@@ -1,0 +1,564 @@
+﻿# Post-exploitation signature rules (CRTP-derived catalog).
+#
+# Each rule matches a SINGLE telemetry event â€” process command line, registry
+# write, named pipe, LSASS handle, network destination. Matchers are
+# AND-combined; `sources` scopes the rule to an event channel:
+#   sysmon   â€” TelemetryEvent from the Sysmon channel (EventId + detail fields)
+#   process  â€” ProcessEvent (Image/CommandLine/ParentImage)
+#   file     â€” FileEvent (path + creator image)
+#   network  â€” NetworkConnectionEvent (EID 3)
+#
+# Coverage notes:
+#   * Endpoint-visible artifacts only. Techniques that are invisible on the
+#     endpoint (LDAP read volume, forged-ticket PAC anomalies, ADCS 4886/4887,
+#     DCSync 4662 on the DC, SDDL edits on WMI/WSMAN/RemoteRegistry objects)
+#     need DC-side Security events â€” see docs/postex_coverage.md.
+#   * Keep regexes anchored on *arguments*, not tool names â€” CRTP labs rename
+#     binaries (evasive-*, Invoke-TheKat).
+
+rules:
+
+  # ---------------------------------------------------------------- staging
+  - id: stage-invisishell-profiler-reg
+    name: Invisi-Shell CLR profiler registered (AMSI/log bypass)
+    phase: defense_evasion
+    mitre: T1562.001
+    severity: high
+    score: 75
+    description: >-
+      COR_PROFILER CLSID InprocServer32 registered under HKCU â€” the
+      Invisi-Shell technique that neuters PowerShell ScriptBlock logging.
+    match:
+      sources: [sysmon]
+      event_ids: [13]
+      target_object: 'Software\\Classes\\CLSID\\\{[0-9a-f-]+\}\\InprocServer32'
+      fields:
+        Details: 'InShellProf|\.dll'
+
+  - id: stage-cor-profiler-env
+    name: COR_PROFILER environment variable set
+    phase: defense_evasion
+    mitre: T1562.001
+    severity: high
+    score: 70
+    description: 'COR_ENABLE_PROFILING/COR_PROFILER env set before launching PowerShell.'
+    match:
+      sources: [process, sysmon]
+      cmdline: 'COR_PROFILER|COR_ENABLE_PROFILING'
+
+  - id: stage-loader-etw-unhook
+    name: Reflective loader invocation (-path/-args, ETW unhook)
+    phase: defense_evasion
+    mitre: T1620
+    severity: high
+    score: 70
+    description: 'Loader-style reflective .NET loader: <loader> -path <exe|url> -args.'
+    match:
+      cmdline: '\bloader\.exe\b.*(-path|-args)\b|-path\s+\S+\.(exe|dll)\s+-args'
+
+  - id: stage-download-cradle
+    name: Download-execute cradle (iex / DownloadString / iwr)
+    phase: execution
+    mitre: T1059.001
+    severity: high
+    score: 75
+    description: 'PowerShell cradle: iex (iwr|DownloadString) â€” classic stager.'
+    match:
+      cmdline: '(iex|Invoke-Expression).*(iwr|Invoke-WebRequest|Invoke-RestMethod|DownloadString|Net\.WebClient)'
+
+  - id: stage-ps-encoded
+    name: PowerShell encoded command (-enc / -ec)
+    phase: execution
+    mitre: T1027
+    severity: medium
+    score: 55
+    match:
+      cmdline: 'powershell.*\s-(en|ec|encodedcommand)\s+[A-Za-z0-9+/=]{40,}'
+
+  - id: stage-netsh-portproxy
+    name: netsh portproxy pivot (v4tov4)
+    phase: lateral_movement
+    mitre: T1090
+    severity: high
+    score: 80
+    description: 'portproxy forwards traffic through the host â€” C2/pivot plumbing.'
+    match:
+      cmdline: 'netsh.*(interface\s+)?portproxy.*add.*v4tov4'
+
+  - id: stage-portproxy-registry
+    name: PortProxy service registry entry created
+    phase: lateral_movement
+    mitre: T1090
+    severity: high
+    score: 80
+    match:
+      sources: [sysmon]
+      event_ids: [12, 13]
+      target_object: 'Services\\PortProxy\\v4tov4'
+
+  - id: stage-firewall-off
+    name: Windows Firewall disabled
+    phase: defense_evasion
+    mitre: T1562.004
+    severity: high
+    score: 75
+    match:
+      cmdline: 'netsh.*advfirewall.*set.*(allprofiles|state).*off'
+      fields: {}
+
+  - id: stage-firewall-reg-off
+    name: Firewall profile disabled via registry
+    phase: defense_evasion
+    mitre: T1562.004
+    severity: high
+    score: 75
+    match:
+      sources: [sysmon]
+      event_ids: [13]
+      target_object: 'FirewallPolicy\\(Standard|Public|Domain|Private)Profile\\EnableFirewall'
+
+  - id: stage-net-share-everyone
+    name: File share granted to Everyone
+    phase: lateral_movement
+    mitre: T1072
+    severity: medium
+    score: 55
+    match:
+      cmdline: 'net\s+share\s+\w+.*=.*(/grant:?Everyone|/grant:.*Everyone)|(icacls|cacls).*Everyone:\(?F'
+
+  - id: stage-netcat-listener
+    name: Netcat-style listener
+    phase: command_control
+    mitre: T1571
+    severity: medium
+    score: 50
+    match:
+      cmdline: '\b(nc|ncat|nc64)\.exe\b.*(-l|-lvp|-lvnp)'
+
+  - id: stage-runas-netonly
+    name: runas /netonly (credential injection process)
+    phase: lateral_movement
+    mitre: T1550
+    severity: medium
+    score: 60
+    description: 'Type-9 NewCredentials logon â€” flagship PtH/injected-cred artifact.'
+    match:
+      cmdline: 'runas.*\/netonly|createnetonly'
+
+  # ------------------------------------------------------- credential access
+  - id: cred-lsass-access
+    name: LSASS handle opened with VM read rights
+    phase: credential_access
+    mitre: T1003.001
+    severity: critical
+    score: 85
+    description: >-
+      Sysmon EID 10 ProcessAccess targeting lsass.exe with PROCESS_VM_READ â€”
+      mimikatz/SafetyKatz/procdump/minidump signature.
+    match:
+      sources: [sysmon]
+      event_ids: [10]
+      target_image: 'lsass\.exe$'
+      granted_access_vm_read: true
+      # Defender/EDR/system processes open LSASS with VM_READ routinely —
+      # without this exclusion the rule fires on MsMpEng every few minutes.
+      image_not: '(MsMpEng|MsSense|NisSrv|SenseIR|lsaiso|wininit|csrss|services|svchost|winlogon|smss|System|wmiprvse|MonitoringHost|HealthService)\.exe$|^System$'
+
+  - id: cred-dump-file
+    name: Memory dump file created
+    phase: credential_access
+    mitre: T1003
+    severity: high
+    score: 70
+    match:
+      sources: [file]
+      event_ids: [11]
+      target_filename: '\.(dmp|dump|mdmp)$'
+
+  - id: cred-mimikatz-verbs
+    name: Mimikatz-style command verbs
+    phase: credential_access
+    mitre: T1003
+    severity: critical
+    score: 90
+    description: >-
+      sekurlsa::/lsadump:: verbs incl. CRTP evasive renames (evasive-sam,
+      evasive-dcsync, evasive-keys, evasive-pth).
+    match:
+      cmdline: '(sekurlsa|lsadump|kerberos|privilege)::|(evasive-)?(sam|dcsync|keys|pth|minidump|trust)|Invoke-(Mimikatz|TheKatz|TheKat)'
+
+  - id: cred-safetykatz-loader
+    name: SafetyKatz / in-memory dump tool names
+    phase: credential_access
+    mitre: T1003
+    severity: high
+    score: 70
+    match:
+      cmdline: '\b(SafetyKatz|SafetyDump|PPLdump|mimikatz|nanodump|comsvcs\.dll.{0,40}MiniDump)\b'
+
+  - id: cred-sam-hive
+    name: SAM/SYSTEM/SECURITY hive copy
+    phase: credential_access
+    mitre: T1003.002
+    severity: high
+    score: 75
+    match:
+      cmdline: 'reg\.exe\s+(save|export).*\\(SAM|SYSTEM|SECURITY)\b|esentutl.*(ntds\.dit|SAM)'
+
+  # --------------------------------------------------------- lateral movement
+  - id: lateral-winrs
+    name: winrs remote execution
+    phase: lateral_movement
+    mitre: T1021.006
+    severity: high
+    score: 70
+    match:
+      cmdline: '\bwinrs(\.exe)?\s+.*-r(emote)?:\S+'
+
+  - id: lateral-winrm-child
+    name: Shell spawned by WinRM provider host
+    phase: lateral_movement
+    mitre: T1021.006
+    severity: medium
+    score: 60
+    description: 'cmd/powershell child of wsmprovhost.exe â€” remote command via WinRM/PSRemoting.'
+    match:
+      sources: [process, sysmon]
+      event_ids: [1]
+      parent_image: 'wsmprovhost\.exe$'
+      image: '(cmd|powershell|pwsh)\.exe$'
+
+  - id: lateral-wmi-child
+    name: Shell spawned by WMI provider host
+    phase: lateral_movement
+    mitre: T1047
+    severity: medium
+    score: 60
+    match:
+      sources: [process, sysmon]
+      event_ids: [1]
+      parent_image: 'wmiprvse\.exe$'
+      image: '(cmd|powershell|pwsh|wscript|cscript)\.exe$'
+
+  - id: lateral-psexec-pipe
+    name: PsExec-style service named pipe
+    phase: lateral_movement
+    mitre: T1569.002
+    severity: high
+    score: 75
+    match:
+      sources: [sysmon]
+      event_ids: [17]
+      pipe_name: 'PSEXESVC|PAExec|RemCom|csexecsvc|ASFOR'
+
+  - id: lateral-admin-share-copy
+    name: File staged to ADMIN$/C$ share
+    phase: lateral_movement
+    mitre: T1570
+    severity: high
+    score: 70
+    match:
+      cmdline: '(xcopy|copy|Copy-Item|robocopy).*\\\\[^\\]+\\(C\$|ADMIN\$)\\'
+
+  - id: lateral-trustedhosts-edit
+    name: WinRM TrustedHosts modified
+    phase: lateral_movement
+    mitre: T1021.006
+    severity: medium
+    score: 55
+    match:
+      cmdline: 'WSMan:\\\\.*TrustedHosts|Set-Item.*TrustedHosts'
+      fields: {}
+
+  - id: lateral-trustedhosts-reg
+    name: WinRM TrustedHosts registry write
+    phase: lateral_movement
+    mitre: T1021.006
+    severity: medium
+    score: 55
+    match:
+      sources: [sysmon]
+      event_ids: [13]
+      target_object: 'WSMAN\\Client\\trustedhosts'
+
+  # ------------------------------------------------------ kerberos / tickets
+  - id: krb-rubeus-verbs
+    name: Rubeus ticket operation
+    phase: credential_access
+    mitre: T1558
+    severity: high
+    score: 80
+    description: >-
+      Rubeus verbs: asktgt/asktgs/kerberoast/s4u/monitor/ptt/golden/silver/
+      diamond + CRTP evasive-* renames â€” matched on arguments, not binary name.
+    match:
+      cmdline: '\b(asktgt|asktgs|kerberoast|s4u|monitor|ptt|golden|silver|diamond|asreproast|evasive-(golden|silver|tgtdeleg))\b.*\/'
+
+  - id: krb-rubeus-args
+    name: Ticket-forging argument set (/sids, /krbkey, /aes256, /msdsspn)
+    phase: persistence
+    mitre: T1558.001
+    severity: critical
+    score: 85
+    description: 'Golden/silver/S4U/diamond forging arguments.'
+    match:
+      cmdline: '\/(krbkey|aes256|rc4|msdsspn|altservice|sids|ticketuser|ticketuserid|impersonateuser|tgtdeleg|certificate|enrollcert|onbehalfof):'
+
+  - id: krb-coercion-pipe
+    name: Auth-coercion RPC pipe (spoolss/netdfs/wsp)
+    phase: lateral_movement
+    mitre: T1187
+    severity: high
+    score: 80
+    description: 'Inbound RPC to printer/DFS/WSP pipes = MS-RPRN/DFSCoerce/WSPCoerce target.'
+    match:
+      sources: [sysmon]
+      event_ids: [17, 18]
+      pipe_name: '(spoolss|netdfs|wsp_svc|lsarpc)'
+
+  - id: krb-coercion-tool
+    name: Coercion tool (SpoolSample/DFSCoerce/WSPCoerce)
+    phase: lateral_movement
+    mitre: T1187
+    severity: high
+    score: 75
+    match:
+      cmdline: '(SpoolSample|MS-RPRN|DFSCoerce|WSPCoerce|PetitPotam|SharpCoerce|Coercer)\.exe.*(\\\\|\s)\S+.*\\\\|\bcoerce\b'
+
+  - id: krb-klist-after-tools
+    name: Ticket cache enumeration (klist)
+    phase: discovery
+    mitre: T1558
+    severity: low
+    score: 30
+    match:
+      cmdline: '\bklist(\.exe)?\s+(tickets|purge|li0sess|get\s+)'
+
+  # -------------------------------------------------------------- persistence
+  - id: persist-dsrm-key
+    name: DSRM backdoor key (DsrmAdminLogonBehavior)
+    phase: persistence
+    mitre: T1078
+    severity: critical
+    score: 90
+    description: 'DsrmAdminLogonBehavior DWORD â€” allows DSRM admin network logon on a DC.'
+    match:
+      sources: [sysmon]
+      event_ids: [12, 13]
+      target_object: 'Control\\Lsa\\DsrmAdminLogonBehavior'
+
+  - id: persist-dsrm-cmdline
+    name: DSRM key set via reg.exe
+    phase: persistence
+    mitre: T1078
+    severity: critical
+    score: 90
+    match:
+      cmdline: 'reg\.exe\s+add.*Lsa.*DsrmAdminLogonBehavior|DsrmAdminLogonBehavior'
+
+  - id: persist-rbcd-attr
+    name: RBCD attribute / delegation config edit
+    phase: persistence
+    mitre: T1098
+    severity: high
+    score: 75
+    description: 'Set-DomainRBCD / msDS-AllowedToActOnBehalfOfOtherIdentity in scripts/cmdlines.'
+    match:
+      cmdline: 'Set-DomainRBCD|AllowedToActOnBehalfOfOtherIdentity|msds-allowedtodelegateto'
+
+  - id: persist-acl-grant
+    name: AD object ACL grant (DCSync rights / GenericAll)
+    phase: persistence
+    mitre: T1098
+    severity: high
+    score: 75
+    match:
+      cmdline: 'Add-DomainObjectAcl|New-DomainObjectAcl|Add-ADComputerServiceAccount|DS-Replication-Get-Changes'
+
+  - id: persist-run-key
+    name: Run/RunOnce registry persistence
+    phase: persistence
+    mitre: T1060
+    severity: medium
+    score: 55
+    match:
+      sources: [sysmon]
+      event_ids: [12, 13]
+      target_object: 'CurrentVersion\\Run(Once)?\\'
+
+  - id: persist-wmi-subscription
+    name: WMI event subscription persistence
+    phase: persistence
+    mitre: T1546.003
+    severity: high
+    score: 75
+    match:
+      cmdline: '__EventFilter|__EventConsumer|CommandLineEventConsumer|__FilterToConsumerBinding|Register-CimIndication|Register-WmiEvent'
+
+  # ------------------------------------------------------------------- ad cs
+  - id: adcs-certify
+    name: Certify AD CS enumeration/request
+    phase: credential_access
+    mitre: T1649
+    severity: high
+    score: 80
+    match:
+      cmdline: 'Certify\.exe\s+(cas|find|request)|\/enrolleeSuppliesSubject|\/template:|\/altname:|\/onbehalfof:'
+
+  - id: adcs-cert-file
+    name: Certificate material (.pfx/.pem) dropped
+    phase: credential_access
+    mitre: T1649
+    severity: medium
+    score: 55
+    match:
+      sources: [file]
+      event_ids: [11]
+      target_filename: '\.(pfx|pem|key)$'
+
+  # -------------------------------------------------------------------- mssql
+  - id: sql-xpcmdshell-child
+    name: sqlservr.exe spawning a shell (xp_cmdshell)
+    phase: execution
+    mitre: T1505.001
+    severity: critical
+    score: 85
+    description: 'cmd/powershell child of sqlservr.exe â€” canonical xp_cmdshell indicator.'
+    match:
+      sources: [process, sysmon]
+      event_ids: [1]
+      parent_image: 'sqlservr\.exe$'
+      image: '(cmd|powershell|pwsh|ftp|net|whoami|xcopy)\.exe$'
+
+  - id: sql-xpcmdshell-cmdline
+    name: xp_cmdshell / openquery linked-server abuse
+    phase: lateral_movement
+    mitre: T1505.001
+    severity: high
+    score: 75
+    match:
+      cmdline: 'xp_cmdshell|openquery|sp_oacreate|sp_configure.+xp_cmdshell|Get-SQLServerLinkCrawl|Get-SQLInstanceDomain'
+
+  # ------------------------------------------------------------ recon / enum
+  - id: recon-powerview
+    name: PowerView/ADModule enumeration verbs
+    phase: discovery
+    mitre: T1087.002
+    severity: medium
+    score: 50
+    match:
+      cmdline: '(Get|Find|Set|Add|New|Remove)-Domain|Get-AD(GroupMember|User|Computer|GPO)|Invoke-BloodHound|SharpHound|Invoke-HuntSMBShares|Find-InterestingDomainAcl|TrustedToAuth|Unconstrained'
+
+  - id: recon-net-domain
+    name: net.exe domain enumeration burst
+    phase: discovery
+    mitre: T1087
+    severity: low
+    score: 30
+    match:
+      cmdline: '\bnet(\.exe)?\s+(group|user|localgroup|view|accounts)\b.*(\/domain|"domain admins"|"enterprise admins")'
+
+  # -------------------------------------------------------------- evasion/misc
+  - id: evade-skblogging-bypass
+    name: ScriptBlock-logging bypass strings
+    phase: defense_evasion
+    mitre: T1562.001
+    severity: high
+    score: 75
+    match:
+      cmdline: 'sbloggingbypass|PSEtwLogProvider|m_enabled|amsiInitFailed|Amsi-Byp|amsi\.dll'
+
+  - id: evade-clear-logs
+    name: Event log clearing
+    phase: defense_evasion
+    mitre: T1070.001
+    severity: high
+    score: 75
+    match:
+      cmdline: 'wevtutil\s+cl\s+|Clear-EventLog|Remove-EventLog|auditpol.*\/clear'
+
+  - id: evade-defender-tamper
+    name: Defender/real-time tamper
+    phase: defense_evasion
+    mitre: T1562.001
+    severity: high
+    score: 80
+    match:
+      cmdline: 'Set-MpPreference.*-(DisableRealtimeMonitoring|ExclusionPath)|Add-MpPreference.*Exclusion|MpPreference.*Disable(IOAV|Behavior|Script)'
+
+  - id: evade-shadow-delete
+    name: Shadow copy deletion
+    phase: impact
+    mitre: T1490
+    severity: high
+    score: 80
+    match:
+      cmdline: 'vssadmin.*delete.*shadows|wmic.*shadowcopy.*delete|bcdedit.*recoveryenabled.*no'
+
+  - id: evade-unhook-etw
+    name: ETW provider unhook strings in tools
+    phase: defense_evasion
+    mitre: T1562.001
+    severity: medium
+    score: 55
+    match:
+      cmdline: 'EtwEventWrite|NtTraceEvent|patch.*etw|unhook'
+
+  # ------------------------------------------------ command & control (egress)
+  - id: c2-quiet-app-egress
+    name: GUI utility making outbound network connection
+    phase: command_and_control
+    mitre: T1071.001
+    severity: critical
+    score: 85
+    description: >-
+      notepad/calc/wordpad/mspaint never legitimately open outbound
+      connections — a classic injected-payload beacon channel (EID 3).
+    match:
+      sources: [sysmon]
+      event_ids: [3]
+      image: '(notepad|calc|wordpad|mspaint|charmap|sndvol)\.exe$'
+
+  - id: c2-lolbin-egress
+    name: Script/DLL LOLBin making outbound connection
+    phase: command_and_control
+    mitre: T1218
+    severity: high
+    score: 70
+    description: >-
+      rundll32/regsvr32/mshta/wscript/cscript/hh/msiexec initiating outbound
+      connections — DLL-stage payloads (Sliver CONFUSED_DOUBTER-style) beacon
+      through the loader process.
+    match:
+      sources: [sysmon]
+      event_ids: [3]
+      image: '(rundll32|regsvr32|mshta|wscript|cscript|hh|msiexec|regsvcs|installutil|odbcconf)\.exe$'
+
+  - id: c2-userpath-egress
+    name: Process in user-writable path making outbound connection
+    phase: command_and_control
+    mitre: T1071
+    severity: medium
+    score: 65
+    description: >-
+      Executable under Temp/Public/Downloads egressing — staged implants and
+      dropped beacons live in user-writable dirs.
+    match:
+      sources: [sysmon]
+      event_ids: [3]
+      image: '\\\\(Temp|tmp|Public|Downloads|Music|Pictures|Videos|Desktop)\\\\[^\\]+\.(exe|dll)$|AppData\\Local\\Temp\\[^\\]+\.exe$'
+
+  - id: c2-unknown-image-egress
+    name: Unresolvable-image process making outbound connection
+    phase: command_and_control
+    mitre: T1071
+    severity: medium
+    score: 55
+    description: >-
+      Sysmon logged "<unknown process>" on an outbound connection — the image
+      could not be resolved (short-lived or tampered image host; seen when
+      injected DLL hosts exit fast after beaconing).
+    match:
+      sources: [sysmon]
+      event_ids: [3]
+      image: '<unknown process>$'

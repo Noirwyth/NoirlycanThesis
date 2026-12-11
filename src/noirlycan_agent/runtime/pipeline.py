@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import queue
 import sys
 from collections.abc import Callable
@@ -19,7 +20,8 @@ from noirlycan_core.models import (
     ProcessEvent,
     TelemetryEvent,
 )
-from noirlycan_core.detection.correlator import Correlator
+from noirlycan_core.detection.correlator import Correlator, NETWORK_WATCH_MIN_SCORE
+from noirlycan_core.detection.signatures import SignatureEngine, match_event
 from noirlycan_core.runtime.agent_policy import load_agent_policy
 from noirlycan_agent.sensors.frida_monitor import (
     FridaInjectionMonitor,
@@ -37,6 +39,35 @@ from noirlycan_agent.sensors.sysmon import (
 from noirlycan_agent.sensors.tcp_watch import TcpWatchPoller
 from noirlycan_agent.sensors.wfp_watch import WfpPoller
 from noirlycan_agent.runtime.event_sink import EventSink
+
+_signature_engine: SignatureEngine | None = None
+_signature_engine_loaded = False
+
+
+def get_signature_engine() -> SignatureEngine | None:
+    """Shared post-exploitation signature engine (lazy, YAML-backed).
+
+    Returns ``None`` when ``postex_rules.yaml`` is absent/empty so collectors
+    keep working on a rules-less install.
+    """
+    global _signature_engine, _signature_engine_loaded
+    if not _signature_engine_loaded:
+        _signature_engine_loaded = True
+        engine = SignatureEngine()
+        _signature_engine = engine if engine.rules else None
+    return _signature_engine
+
+
+def emit_signature_findings(
+    engine: SignatureEngine | None,
+    event: object,
+    writer: EventSink,
+) -> list[Finding]:
+    findings = list(match_event(engine, event))
+    for finding in findings:
+        writer.write("finding", finding)
+        print_finding(finding)
+    return findings
 
 
 def print_finding(finding: Finding) -> None:
@@ -119,20 +150,55 @@ def create_monitor_or_none(logs_dir: Path | str | None = None) -> FridaInjection
         return None
 
 
-def safe_attach(monitor: FridaInjectionMonitor, pid: int) -> None:
+_attach_failed_images: set[str] = set()
+"""Images whose auto-attach already failed once — repeat failures stay silent."""
+
+_DEFAULT_ATTACH_DENY: tuple[str, ...] = (
+    "frida-*",
+    "python*.exe",
+    "noirlycan*",
+    "conhost.exe",
+    "lsass.exe",
+    "csrss.exe",
+    "services.exe",
+    "smss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "msmpeng.exe",
+    "mssense.exe",
+    "svchost.exe",
+    "searchindexer.exe",
+    "runtimebroker.exe",
+)
+
+
+def safe_attach(
+    monitor: FridaInjectionMonitor,
+    pid: int,
+    image: str = "",
+    quiet_repeats: bool = False,
+) -> None:
     try:
         monitor.attach(pid)
         print(f"[+] Frida attached to PID {pid}")
     except Exception as exc:
+        key = image.lower() or str(pid)
+        if quiet_repeats and key in _attach_failed_images:
+            return
+        _attach_failed_images.add(key)
         print(f"[!] Could not attach to PID {pid}: {exc}", file=sys.stderr)
 
 
-def should_auto_attach(event: ProcessEvent) -> bool:
+def should_auto_attach(event: ProcessEvent, deny_images: list[str] | None = None) -> bool:
     if not event.image:
         return False
     suffix = Path(event.image).suffix.lower()
     if suffix not in {".exe", ".dll", ".scr", ".com"}:
         return False
+    name = Path(event.image).name.lower()
+    for pattern in _DEFAULT_ATTACH_DENY if deny_images is None else deny_images:
+        if fnmatch.fnmatch(name, pattern):
+            return False
     image = event.image.lower()
     if "\\windows\\system32\\" in image and not event.parent_image:
         return False
@@ -143,7 +209,14 @@ def handle_network_event(
     event: NetworkConnectionEvent,
     correlator: Correlator,
     writer: EventSink,
+    signature_findings: list[Finding] | None = None,
 ) -> None:
+    if signature_findings:
+        # A c2-* signature fired on this very connection — arm the watch on
+        # the source pid so the beacon stream is captured, not dropped by
+        # the gate that should be recording it.
+        if any(f.score >= NETWORK_WATCH_MIN_SCORE for f in signature_findings):
+            correlator.arm_network_watch(event.pid, event.timestamp)
     watched, enriched_finding = correlator.add_network_connection(event)
     if watched is None:
         return
@@ -220,8 +293,9 @@ def process_sysmon_batch(
     except SysmonUnavailable as exc:
         print(f"[!] Sysmon unavailable: {exc}", file=sys.stderr)
         return 0
-    watched_pids = correlator.network_watch_pids()
+    engine = get_signature_engine()
     for event in events:
+        signature_findings = emit_signature_findings(engine, event, writer)
         if isinstance(event, FileEvent):
             if file_handler is not None:
                 file_handler(event)
@@ -234,11 +308,15 @@ def process_sysmon_batch(
             if process_handler is not None:
                 process_handler(event)
             if auto_attach and monitor is not None and should_auto_attach(event):
-                safe_attach(monitor, event.pid)
+                safe_attach(monitor, event.pid, image=event.image, quiet_repeats=True)
         elif isinstance(event, NetworkConnectionEvent):
-            if event.pid not in watched_pids:
+            if not signature_findings and event.pid not in correlator.network_watch_pids(
+                event.timestamp
+            ):
                 continue
-            handle_network_event(event, correlator, writer)
+            handle_network_event(
+                event, correlator, writer, signature_findings=signature_findings
+            )
         elif isinstance(event, TelemetryEvent):
             correlator.note_sysmon_process_ref(event)
             if raw_events or event.kind in RAW_SYSMON_KINDS:
@@ -274,6 +352,31 @@ def drain_wfp_watch(
         return
     for event in wfp_poller.poll(watched):
         handle_network_event(event, correlator, writer)
+
+
+_EVASION_EMIT_INTERVAL = 30.0  # seconds between repeats of the same signal
+_evasion_windows: dict[tuple[str, str, str], tuple[float, int]] = {}
+
+
+def _evasion_emit_allowed(event: EvasionSignalEvent) -> bool:
+    """Rate-limit repeated evasion signals per (image, kind, api).
+
+    Interpreters and runtimes (python.exe, .NET JIT) call timing APIs
+    constantly — without dedup a hooked benign process floods both the
+    console and the JSONL.  The first signal per key is emitted at once;
+    repeats inside ``_EVASION_EMIT_INTERVAL`` are counted and folded into
+    the next allowed emission's ``suppressed_count`` detail.
+    """
+    key = ((event.image or "").lower(), event.kind, event.api)
+    now = event.timestamp.timestamp()
+    last_emit, suppressed = _evasion_windows.get(key, (0.0, 0))
+    if now - last_emit < _EVASION_EMIT_INTERVAL:
+        _evasion_windows[key] = (last_emit, suppressed + 1)
+        return False
+    if suppressed:
+        event.details["suppressed_count"] = suppressed
+    _evasion_windows[key] = (now, 0)
+    return True
 
 
 def drain_frida(
@@ -321,23 +424,32 @@ def drain_frida(
                 correlator.note_process_create_hint(actor_pid, runtime_event.payload)
         evasion_event = runtime_event_to_evasion(runtime_event)
         if evasion_event is not None:
-            writer.write("evasion", evasion_event)
-            print(
-                f"[EVASION:{evasion_event.kind}] PID {evasion_event.pid or '-'} "
-                f"({evasion_event.image or 'unknown'}) via {evasion_event.api}",
-                flush=True,
-            )
+            if _evasion_emit_allowed(evasion_event):
+                writer.write("evasion", evasion_event)
+                suppressed = evasion_event.details.get("suppressed_count")
+                suffix = f" (+{suppressed} repeats)" if suppressed else ""
+                print(
+                    f"[EVASION:{evasion_event.kind}] PID {evasion_event.pid or '-'} "
+                    f"({evasion_event.image or 'unknown'}) via {evasion_event.api}{suffix}",
+                    flush=True,
+                )
             continue
         process_event = runtime_event_to_process(runtime_event)
         if process_event is not None:
             writer.write("frida_process", process_event)
+            emit_signature_findings(get_signature_engine(), process_event, writer)
             correlator.add_process(process_event)
             if auto_attach and should_auto_attach(process_event):
                 safe_attach(monitor, process_event.pid)
             continue
         network_event = runtime_event_to_network(runtime_event)
         if network_event is not None:
-            handle_network_event(network_event, correlator, writer)
+            signature_findings = emit_signature_findings(
+                get_signature_engine(), network_event, writer
+            )
+            handle_network_event(
+                network_event, correlator, writer, signature_findings=signature_findings
+            )
             continue
         primitive = runtime_event_to_primitive(runtime_event)
         if primitive is not None:

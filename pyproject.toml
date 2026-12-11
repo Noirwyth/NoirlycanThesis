@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 dependencies = [
     "cryptography>=42",
     "pefile",
+    "pyyaml>=6.0.1,<7",
 ]
 
 [project.optional-dependencies]
@@ -63,3 +64,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 noirlycan_agent = ["frida_hooks/*.js"]
+noirlycan_core = ["rules/*.yaml"]

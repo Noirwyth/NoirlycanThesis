@@ -435,6 +435,7 @@ source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "pefile" },
+    { name = "pyyaml" },
 ]
 
 [package.optional-dependencies]
@@ -500,6 +501,7 @@ requires-dist = [
     { name = "pywin32", marker = "sys_platform == 'win32' and extra == 'agent'" },
     { name = "pywin32", marker = "sys_platform == 'win32' and extra == 'full'" },
     { name = "pywin32", marker = "sys_platform == 'win32' and extra == 'lab'" },
+    { name = "pyyaml", specifier = ">=6.0.1,<7" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'backend'", specifier = ">=0.32" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'full'", specifier = ">=0.32" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'lab'", specifier = ">=0.32" },

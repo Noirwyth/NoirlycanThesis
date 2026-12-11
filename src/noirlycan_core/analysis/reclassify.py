@@ -101,6 +101,7 @@ def file_event_from_jsonl(value: dict[str, Any]) -> FileEvent | None:
         signed=value.get("signed"),
         entropy=value.get("entropy"),
         pe=value.get("pe"),
+        event_id=_safe_int(value.get("event_id")),
     )
 
 
@@ -113,6 +114,7 @@ def telemetry_event_from_jsonl(value: dict[str, Any]) -> TelemetryEvent:
         pid=_safe_int(value.get("pid")),
         process_image=value.get("process_image"),
         data=data if isinstance(data, dict) else {},
+        event_id=_safe_int(value.get("event_id")),
     )
 
 
@@ -133,6 +135,7 @@ def process_event_from_jsonl(value: dict[str, Any]) -> ProcessEvent | None:
         parent_image=value.get("parent_image"),
         created_from_file=value.get("created_from_file"),
         flags=[str(flag) for flag in flags],
+        event_id=_safe_int(value.get("event_id")),
     )
 
 

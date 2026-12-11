@@ -35,6 +35,7 @@ class TelemetryEvent:
     pid: int | None = None
     process_image: str | None = None
     data: dict[str, Any] = field(default_factory=dict)
+    event_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class FileEvent:
     signed: bool | None = None
     entropy: float | None = None
     pe: bool | None = None
+    event_id: int | None = None
 
     @property
     def suffix(self) -> str:
@@ -63,6 +65,7 @@ class ProcessEvent:
     parent_image: str | None = None
     created_from_file: str | None = None
     flags: list[str] = field(default_factory=list)
+    event_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -110,10 +113,17 @@ class NetworkConnectionEvent:
     initiated: bool | None = None
     succeeded: bool | None = None
     source: str | None = None
+    event_id: int | None = None
 
     @property
     def endpoint(self) -> str:
-        host = self.destination_hostname or self.destination_ip or "unknown"
+        # Sysmon writes "-" for unresolvable hostnames — treat as empty.
+        hostname = self.destination_hostname
+        host = (
+            self.destination_ip or "unknown"
+            if hostname in (None, "", "-")
+            else hostname
+        )
         if self.destination_port is not None:
             return f"{host}:{self.destination_port}"
         return host

@@ -22,6 +22,7 @@ def main(argv: list[str] | None = None) -> int:
         "triage": command_triage,
         "batch": command_batch,
         "compare": command_compare,
+        "replay": command_replay,
     }
     handler = handlers.get(args.command)
     if handler is None:
@@ -60,6 +61,15 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--defender", action="store_true")
     compare.add_argument("--virustotal", action="store_true", help="Query VirusTotal (needs VT_API_KEY)")
     compare.add_argument("--vt-delay", type=float, default=15.0)
+
+    replay = subparsers.add_parser(
+        "replay",
+        help="Replay exported .evtx (sandbox guest logs) through the detection engines",
+    )
+    replay.add_argument("path", type=Path, help="EVTX file or directory of .evtx files")
+    replay.add_argument("--minimum-score", type=int, default=50, help="Minimum finding score")
+    replay.add_argument("--jsonl", type=Path, help="Session log path (default: logs/session-<timestamp>.jsonl)")
+    replay.add_argument("--no-jsonl", action="store_true", help="Do not write a session log")
     return parser
 
 
@@ -139,6 +149,94 @@ def command_compare(args: argparse.Namespace) -> int:
     )
     write_batch_report(report, args.output)
     print(f"[+] Comparison report written to {args.output}")
+    return 0
+
+
+def command_replay(args: argparse.Namespace) -> int:
+    """Replay exported .evtx (sandbox guest logs) through the engines.
+
+    Pipeline: Sysmon records -> parse_sysmon_xml -> SignatureEngine +
+    Correlator (process/file context + EID-8 primitives).  Other channels
+    (Security/PowerShell) become generic TelemetryEvents for signatures.
+    """
+    from noirlycan_agent.runtime.event_sink import JsonlWriter
+    from noirlycan_agent.runtime.pipeline import (
+        emit_signature_findings,
+        get_signature_engine,
+        handle_network_event,
+        print_finding,
+    )
+    from noirlycan_agent.sensors.evtx import iter_evtx_dir
+    from noirlycan_core.detection.correlator import Correlator
+    from noirlycan_core.models import (
+        FileEvent,
+        NetworkConnectionEvent,
+        ProcessEvent,
+        TelemetryEvent,
+    )
+    from noirlycan_core.storage.log_store import new_session_log_path
+    from noirlycan_core.trace.sysmon import (
+        access_from_process_access,
+        primitive_from_remote_thread,
+    )
+
+    writer = JsonlWriter(
+        None if getattr(args, "no_jsonl", False) else (args.jsonl or new_session_log_path())
+    )
+    logs_dir = writer.path.parent if writer.path is not None else None
+    correlator = Correlator(minimum_score=args.minimum_score, logs_dir=logs_dir)
+    engine = get_signature_engine()
+    source = args.path
+    if not source.exists():
+        print(f"[!] Replay path not found: {source}", file=sys.stderr)
+        return 2
+    if writer.path is not None:
+        print(f"[+] Logging to {writer.path}")
+
+    counts = {"events": 0, "signature_hits": 0, "findings": 0}
+    per_file: dict[str, int] = {}
+    for file, _xml, event in iter_evtx_dir(source):
+        counts["events"] += 1
+        per_file[file.name] = per_file.get(file.name, 0) + 1
+
+        signature_findings = emit_signature_findings(engine, event, writer)
+        counts["signature_hits"] += len(signature_findings)
+        counts["findings"] += len(signature_findings)
+
+        if isinstance(event, ProcessEvent):
+            writer.write("sysmon", event)
+            correlator.add_process(event)
+        elif isinstance(event, FileEvent):
+            writer.write("file", event)
+            correlator.add_file(event)
+        elif isinstance(event, NetworkConnectionEvent):
+            writer.write("sysmon", event)
+            handle_network_event(
+                event, correlator, writer, signature_findings=signature_findings
+            )
+        elif isinstance(event, TelemetryEvent):
+            writer.write("sysmon", event)
+            correlator.note_sysmon_process_ref(event)
+            access = access_from_process_access(event)
+            if access is not None:
+                correlator.add_process_access(access)
+            primitive = primitive_from_remote_thread(event)
+            if primitive is not None:
+                writer.write("primitive", primitive)
+                for finding in correlator.add_primitive(primitive):
+                    counts["findings"] += 1
+                    writer.write("finding", finding)
+                    print_finding(finding)
+
+    writer.close()
+    print(
+        f"[+] Replay complete: {counts['events']} events "
+        f"({', '.join(f'{k}={v}' for k, v in sorted(per_file.items()))}), "
+        f"{counts['signature_hits']} signature hits, "
+        f"{counts['findings']} findings"
+        + (f" -> {writer.path}" if writer.path else ""),
+        flush=True,
+    )
     return 0
 
 

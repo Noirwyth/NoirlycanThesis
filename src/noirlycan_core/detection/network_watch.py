@@ -18,20 +18,28 @@ NETWORK_WATCH_SECONDS = 300
 class NetworkWatch:
     def __init__(self) -> None:
         self._watch_until: dict[int, datetime] = {}
+        self._seconds: dict[int, int] = {}
         self.connections: dict[int, list[NetworkConnectionEvent]] = defaultdict(list)
 
     def watch(self, pid: int, start: datetime, seconds: int) -> None:
+        self._seconds[pid] = seconds
         self._watch_until[pid] = start + timedelta(seconds=seconds)
 
     def active_pids(self, now: datetime) -> set[int]:
         for pid in [pid for pid, until in self._watch_until.items() if until < now]:
             del self._watch_until[pid]
+            self._seconds.pop(pid, None)
         return set(self._watch_until)
 
     def record(self, event: NetworkConnectionEvent) -> bool:
         """Keep the connection if its PID is being watched."""
         if event.pid not in self.active_pids(event.timestamp):
             return False
+        # Sliding window: a live beacon keeps renewing its own watch so the
+        # stream stays captured for as long as C2 traffic flows.
+        self._watch_until[event.pid] = event.timestamp + timedelta(
+            seconds=self._seconds[event.pid]
+        )
         self.connections[event.pid].append(event)
         return True
 

@@ -194,6 +194,17 @@ class Correlator:
     def network_watch_pids(self, now: datetime | None = None) -> set[int]:
         return self.network_watch.active_pids(now or datetime.now(timezone.utc))
 
+    def arm_network_watch(self, pid: int, timestamp: datetime) -> None:
+        """Arm the outbound-watch window on ``pid`` (signature findings).
+
+        ``c2-*`` rules fire on the EID 3 that *is* the beacon — without this
+        the connection would be dropped by the same watch gate that should
+        record it.
+        """
+        policy = self.reload_agent_policy()
+        seconds = policy.net_watch_seconds() if policy else NETWORK_WATCH_SECONDS
+        self.network_watch.watch(pid, timestamp, seconds)
+
     # -- analysis -----------------------------------------------------------
 
     def _evaluate_chain(self, key: ChainKey, latest: MemoryPrimitive) -> Finding | None:

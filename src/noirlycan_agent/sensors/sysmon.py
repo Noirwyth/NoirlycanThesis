@@ -95,6 +95,7 @@ def parse_sysmon_xml(
             command_line=data.get("CommandLine") or None,
             parent_pid=_safe_int(data.get("ParentProcessId")),
             parent_image=data.get("ParentImage") or None,
+            event_id=event_id,
         )
     if event_id in {11, 15}:
         target = data.get("TargetFilename", "")
@@ -106,12 +107,14 @@ def parse_sysmon_xml(
                 pid=_safe_int(data.get("ProcessId")),
                 process_image=data.get("Image"),
                 data=data,
+                event_id=event_id,
             )
         return FileEvent(
             timestamp=timestamp,
             path=target,
             creator_pid=_safe_int(data.get("ProcessId")),
             creator_image=data.get("Image") or None,
+            event_id=event_id,
         )
     if event_id == 3:
         initiated = data.get("Initiated")
@@ -129,6 +132,7 @@ def parse_sysmon_xml(
             # for a connect() attempt that timed out or was refused.
             succeeded=True,
             source="sysmon",
+            event_id=event_id,
         )
     if event_id in {7, 8, 10, 22, 23, 26}:
         return TelemetryEvent(
@@ -138,6 +142,7 @@ def parse_sysmon_xml(
             pid=_safe_int(data.get("ProcessId") or data.get("SourceProcessId")),
             process_image=data.get("Image") or data.get("SourceImage"),
             data=data,
+            event_id=event_id,
         )
     return None
 
