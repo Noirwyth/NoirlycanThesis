@@ -84,6 +84,9 @@ class PostexRule:
     mitre: str
     description: str
     match: dict[str, Any] = field(default_factory=dict)
+    # When true the agent is allowed to terminate the *actor* of this finding
+    # outright (auto-kill still gated by the console policy severity gate).
+    auto_kill: bool = False
 
 
 def _rules_yaml_path() -> Path | None:
@@ -133,6 +136,7 @@ def load_postex_rules() -> list[PostexRule]:
                 mitre=str(raw.get("mitre") or ""),
                 description=str(raw.get("description") or ""),
                 match=raw.get("match") if isinstance(raw.get("match"), dict) else {},
+                auto_kill=bool(raw.get("auto_kill", False)),
             )
         )
     return rules
@@ -165,6 +169,7 @@ def _event_context(event: object) -> dict[str, Any] | None:
             "image": event.image,
             "parent_image": event.parent_image,
             "cmdline": event.command_line,
+            "integrity": event.integrity_level,
             "details": {},
         }
     if isinstance(event, FileEvent):
@@ -215,6 +220,7 @@ def _event_context(event: object) -> dict[str, Any] | None:
             or event.process_image,
             "parent_image": _detail(details, "ParentImage", "parent_image"),
             "cmdline": _detail(details, "CommandLine", "command_line"),
+            "integrity": _detail(details, "IntegrityLevel", "integrity_level"),
             "details": details,
         }
     return None
@@ -267,6 +273,7 @@ def _rule_matches(rule: PostexRule, ctx: dict[str, Any]) -> bool:
         ("image", ctx["image"]),
         ("parent_image", ctx["parent_image"]),
         ("cmdline", ctx["cmdline"]),
+        ("integrity", ctx.get("integrity")),
         ("filename", ctx.get("filename")),
         ("dest_host", (ctx["details"].get("DestinationHostname"))),
         (
@@ -383,6 +390,8 @@ class SignatureEngine:
                 if value not in (None, "")
             },
         }
+        if rule.auto_kill:
+            evidence["auto_kill"] = True
         if ctx.get("cmdline"):
             evidence["command_line"] = str(ctx["cmdline"])[:400]
         if details.get("CallTrace"):

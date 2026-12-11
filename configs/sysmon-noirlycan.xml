@@ -47,6 +47,18 @@
     <!-- Detect remote thread injection -->
     <CreateRemoteThread onmatch="include" />
 
+    <!-- UAC-bypass + persistence-prone registry paths (targeted, low-noise) -->
+    <RegistryEvent onmatch="include">
+      <TargetObject condition="contains">\Software\Classes\ms-settings\</TargetObject>
+      <TargetObject condition="contains">\Software\Classes\ms-windows-store\</TargetObject>
+      <TargetObject condition="contains">\Software\Classes\exefile\</TargetObject>
+      <TargetObject condition="contains">\Software\Classes\mscfile\</TargetObject>
+      <TargetObject condition="contains">\Software\Classes\Folder\shell\</TargetObject>
+      <TargetObject condition="contains">\Software\Classes\CLSID\</TargetObject>
+      <TargetObject condition="contains">\Software\Microsoft\Windows\CurrentVersion\Run</TargetObject>
+      <TargetObject condition="contains">\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\</TargetObject>
+    </RegistryEvent>
+
     <!-- Disable noisy ADS hashing -->
     <FileCreateStreamHash onmatch="exclude" />
 

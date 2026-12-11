@@ -562,3 +562,84 @@ rules:
       sources: [sysmon]
       event_ids: [3]
       image: '<unknown process>$'
+
+  # ---- Privilege escalation / UAC bypass (auto-kill eligible) ----
+
+  - id: uac-autoelevate-child
+    name: Auto-elevated binary spawning a child process
+    phase: privilege_escalation
+    mitre: T1548.002
+    severity: critical
+    score: 85
+    auto_kill: true
+    description: >-
+      fodhelper/computerdefaults/eventvwr/sdclt & friends are auto-elevate
+      whitelist binaries abused for UAC bypass - legit elevation flows through
+      consent.exe/AppInfo, never through these binaries spawning children.
+    match:
+      sources: [sysmon]
+      event_ids: [1]
+      parent_image: '(?i)\\(fodhelper|computerdefaults|eventvwr|sdclt|dcm|dcn|slui|winsat|CompMgmtLauncher|cliconfg|eudcedit|SystemPropertiesAdvanced|SystemPropertiesComputerName|SystemPropertiesDataExecutionPrevention|SystemPropertiesHardware|SystemPropertiesPerformance|SystemPropertiesProtection|SystemPropertiesRemote)\.exe$'
+
+  - id: uac-elevated-token-child
+    name: High-integrity child spawned outside the consent/AppInfo path
+    phase: privilege_escalation
+    mitre: T1548.002
+    severity: high
+    score: 75
+    auto_kill: true
+    description: >-
+      A High/System-integrity process whose creator is NOT svchost/consent/
+      AppInfo (the real UAC elevation path) - classic post-bypass child.
+    match:
+      sources: [sysmon]
+      event_ids: [1]
+      integrity: '(?i)(High|System)'
+      parent_image_not: '(?i)\\(services|svchost|consent|msiexec|TiWorker|TrustedInstaller|sihost|winlogon|wininit|lsm|csrss|smss|smartscreen|SystemSettings|StartMenuExperienceHost|SearchHost|ShellExperienceHost|ApplicationFrameHost|dllhost|taskhostw|RuntimeBroker|setuphost|wuauclt|usoclient|MoUsoCoreWorker|InstallAgent|MusNotifyIcon|sppsvc|WUDFHost|MsMpEng|MpCmdRun|MsSense|NisSrv)\.exe$'
+      image_not: '(?i)\\(consent|sihost|RuntimeBroker|ApplicationFrameHost|SystemSettings|TextInputHost|SearchHost|StartMenuExperienceHost|ShellExperienceHost|LockApp|dllhost|taskhostw|MpCmdRun|MsMpEng|MsSense|SenseIR|NisSrv|sppsvc|WUDFHost|MoUsoCoreWorker|usoclient|wuauclt)\.exe$'
+
+  - id: uac-classes-hijack
+    name: Registry hijack of auto-elevate protocol classes
+    phase: privilege_escalation
+    mitre: T1548.002
+    severity: critical
+    score: 90
+    auto_kill: true
+    description: >-
+      Write under HKCU\Software\Classes\ms-settings|exefile|mscfile|Folder -
+      fodhelper/computerdefaults/sdclt bypasses hijack these verbs so an
+      auto-elevated binary runs attacker content.
+    match:
+      sources: [sysmon]
+      event_ids: [12, 13, 14]
+      target_object: '(?i)\\Software\\Classes\\(ms-settings|ms-windows-store|exefile|mscfile|Folder|launcher\.systemsettings)\\'
+
+  - id: uac-mock-trusted-dir
+    name: File created under mock Windows directory (trailing-space path)
+    phase: privilege_escalation
+    mitre: T1548.002
+    severity: high
+    score: 70
+    auto_kill: true
+    description: >-
+      Drop into "C:\Windows \System32" (space in dir name) - mock trusted
+      directory trick for DLL search-order hijack of auto-elevated binaries.
+    match:
+      sources: [sysmon]
+      event_ids: [11]
+      target_filename: '(?i)\\windows\s+\\(system32|syswow64)\\'
+
+  - id: uac-bypass-cmdline
+    name: Known UAC-bypass invocation on the command line
+    phase: privilege_escalation
+    mitre: T1548.002
+    severity: high
+    score: 70
+    auto_kill: true
+    description: >-
+      eventvwr /c, sdclt /kickoffelev, cmstp .inf, SilentCleanup task run,
+      control.exe name tricks - documented UAC bypass invocations.
+    match:
+      sources: [sysmon]
+      event_ids: [1]
+      cmdline: '(?i)eventvwr(\.exe)?\s+/?c\b|sdclt(\.exe)?\s+/kickoffelev|cmstp(\.exe)?\s+.+\.inf|schtasks(\.exe)?\s+/run.*silentcleanup'

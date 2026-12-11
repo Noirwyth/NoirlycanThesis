@@ -95,6 +95,7 @@ def parse_sysmon_xml(
             command_line=data.get("CommandLine") or None,
             parent_pid=_safe_int(data.get("ParentProcessId")),
             parent_image=data.get("ParentImage") or None,
+            integrity_level=data.get("IntegrityLevel") or None,
             event_id=event_id,
         )
     if event_id in {11, 15}:
@@ -134,7 +135,7 @@ def parse_sysmon_xml(
             source="sysmon",
             event_id=event_id,
         )
-    if event_id in {7, 8, 10, 22, 23, 26}:
+    if event_id in {7, 8, 10, 12, 13, 14, 17, 18, 22, 23, 26}:
         return TelemetryEvent(
             source=EventSource.SYSMON,
             kind=f"sysmon_eid_{event_id}",

@@ -65,6 +65,9 @@ class ProcessEvent:
     parent_image: str | None = None
     created_from_file: str | None = None
     flags: list[str] = field(default_factory=list)
+    # Sysmon EID 1 IntegrityLevel ("Medium", "High", "System") — a High/System
+    # child of a user-context parent is the UAC-bypass smoking gun.
+    integrity_level: str | None = None
     event_id: int | None = None
 
 

@@ -264,12 +264,19 @@ def _connect_console(args: argparse.Namespace, logs_dir: Path | None, *, mode: s
 
 
 def _maybe_auto_kill(console: ConsoleClient, finding: Any) -> None:
-    if not isinstance(finding, Finding) or finding.target_pid is None or finding.target_pid <= 0:
+    if not isinstance(finding, Finding):
+        return
+    pid, image = finding.target_pid, finding.target_image
+    if (pid is None or pid <= 0) and (finding.evidence or {}).get("auto_kill"):
+        # Signature findings have no victim — the hostile process IS the
+        # actor (e.g. the elevated child of a UAC-bypass parent).
+        pid, image = finding.actor_pid, finding.actor_image
+    if pid is None or pid <= 0:
         return
     if console.should_auto_kill(finding.severity.value) and kill_process(
-        finding.target_pid, expected_image=finding.target_image
+        pid, expected_image=image
     ):
-        print(f"[+] Auto-kill executed for PID {finding.target_pid} ({finding.severity.value})", flush=True)
+        print(f"[+] Auto-kill executed for PID {pid} ({finding.severity.value})", flush=True)
 
 
 def _lock_file_watch_from_cli(args: argparse.Namespace, logs_dir: Path | None) -> None:
