@@ -38,6 +38,7 @@ from noirlycan_agent.sensors.sysmon import (
 )
 from noirlycan_agent.sensors.tcp_watch import TcpWatchPoller
 from noirlycan_agent.sensors.wfp_watch import WfpPoller
+from noirlycan_agent.runtime.commands import terminate
 from noirlycan_agent.runtime.event_sink import EventSink
 
 _signature_engine: SignatureEngine | None = None
@@ -210,6 +211,7 @@ def handle_network_event(
     correlator: Correlator,
     writer: EventSink,
     signature_findings: list[Finding] | None = None,
+    kill_on_beacon: bool = False,
 ) -> None:
     if signature_findings:
         # A c2-* signature fired on this very connection — arm the watch on
@@ -226,11 +228,13 @@ def handle_network_event(
     policy = correlator.reload_agent_policy()
     beacon_enabled = policy.beacon if policy is not None else True
     allowlist = policy.allowlist if policy is not None else None
+    include_private = bool(getattr(policy, "beacon_private", False))
     if is_external_beacon_candidate(
         watched.destination_ip,
         watched.destination_hostname,
         enabled=beacon_enabled,
         allowlist=allowlist,
+        include_private=include_private,
     ):
         print(
             f"[NETWORK:BEACON?] PID {watched.pid} "
@@ -246,11 +250,40 @@ def handle_network_event(
                 f"{watched.endpoint}",
                 flush=True,
             )
+        if kill_on_beacon and watched.pid not in _KILLED_BEACON_PIDS:
+            _KILLED_BEACON_PIDS.add(watched.pid)
+            try:
+                ok, reason = terminate(watched.pid, expected_image=watched.image)
+            except Exception as exc:  # noqa: BLE001 - a failed kill must not stall the drain
+                ok, reason = False, f"kill error: {exc}"
+            writer.write(
+                "response",
+                {
+                    "action": "kill_on_beacon",
+                    "pid": watched.pid,
+                    "image": watched.image,
+                    "endpoint": watched.endpoint,
+                    "ok": ok,
+                    "reason": reason,
+                },
+            )
+            if ok:
+                print(
+                    f"[KILL] PID {watched.pid} ({watched.image or 'unknown'}) "
+                    f"terminated after beacon connect -> {watched.endpoint}",
+                    flush=True,
+                )
+            else:
+                print(f"[!] Kill PID {watched.pid} failed: {reason}", file=sys.stderr, flush=True)
     else:
         print(
             f"[NETWORK] PID {watched.pid} "
             f"({watched.image or 'unknown'}) -> {watched.endpoint}"
         )
+
+
+_KILLED_BEACON_PIDS: set[int] = set()
+"""PIDs already terminated by --kill-on-beacon; avoids repeat taskkill spam."""
 
 
 def runtime_event_to_evasion(runtime_event) -> EvasionSignalEvent | None:
@@ -287,6 +320,7 @@ def process_sysmon_batch(
     process_handler: ProcessEventHandler | None = None,
     max_events: int = 200,
     raw_events: bool = False,
+    kill_on_beacon: bool = False,
 ) -> int:
     try:
         events = list(sysmon.poll_once(max_events=max_events))
@@ -315,7 +349,11 @@ def process_sysmon_batch(
             ):
                 continue
             handle_network_event(
-                event, correlator, writer, signature_findings=signature_findings
+                event,
+                correlator,
+                writer,
+                signature_findings=signature_findings,
+                kill_on_beacon=kill_on_beacon,
             )
         elif isinstance(event, TelemetryEvent):
             correlator.note_sysmon_process_ref(event)
@@ -334,24 +372,28 @@ def drain_tcp_watch(
     tcp_poller: TcpWatchPoller,
     correlator: Correlator,
     writer: EventSink,
+    *,
+    kill_on_beacon: bool = False,
 ) -> None:
     watched = correlator.network_watch_pids()
     if not watched:
         return
     for event in tcp_poller.poll(watched):
-        handle_network_event(event, correlator, writer)
+        handle_network_event(event, correlator, writer, kill_on_beacon=kill_on_beacon)
 
 
 def drain_wfp_watch(
     wfp_poller: WfpPoller,
     correlator: Correlator,
     writer: EventSink,
+    *,
+    kill_on_beacon: bool = False,
 ) -> None:
     watched = correlator.network_watch_pids()
     if not watched:
         return
     for event in wfp_poller.poll(watched):
-        handle_network_event(event, correlator, writer)
+        handle_network_event(event, correlator, writer, kill_on_beacon=kill_on_beacon)
 
 
 _EVASION_EMIT_INTERVAL = 30.0  # seconds between repeats of the same signal
@@ -385,6 +427,7 @@ def drain_frida(
     writer: EventSink,
     auto_attach: bool = False,
     raw_events: bool = False,
+    kill_on_beacon: bool = False,
 ) -> None:
     while True:
         try:
@@ -448,7 +491,11 @@ def drain_frida(
                 get_signature_engine(), network_event, writer
             )
             handle_network_event(
-                network_event, correlator, writer, signature_findings=signature_findings
+                network_event,
+                correlator,
+                writer,
+                signature_findings=signature_findings,
+                kill_on_beacon=kill_on_beacon,
             )
             continue
         primitive = runtime_event_to_primitive(runtime_event)

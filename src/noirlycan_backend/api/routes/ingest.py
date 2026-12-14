@@ -70,7 +70,41 @@ def _client_ip(request: Request, reported: str = "") -> str:
 
 def _console_reply(agent_id: str) -> dict[str, Any]:
     database = get_database()
-    return {"ok": True, "commands": database.pop_agent_commands(agent_id), **database.rules_payload_for_agent()}
+    return {
+        "ok": True,
+        "commands": database.pop_agent_commands(agent_id),
+        "agent": database.agent_flags(agent_id),
+        **database.rules_payload_for_agent(),
+    }
+
+
+_KILL_RESPONSE_ACTIONS = {"kill_on_beacon", "auto_kill"}
+
+
+def _record_kill_response(database, agent_id: str, value: dict[str, Any]) -> None:
+    """Agent-initiated kills arrive as ``response`` events; fold them into the
+    killed-process table so the dashboard shows them like console kills."""
+    action = str(value.get("action") or "")
+    if action not in _KILL_RESPONSE_ACTIONS:
+        return
+    try:
+        pid = int(value.get("pid") or 0)
+    except (TypeError, ValueError):
+        return
+    if pid <= 0:
+        return
+    endpoint = str(value.get("endpoint") or "")
+    reason = str(value.get("reason") or "")
+    detail = f"{action} {endpoint}".strip()
+    if reason:
+        detail = f"{detail}: {reason}"
+    database.record_agent_kill(
+        agent_id=agent_id,
+        pid=pid,
+        image=str(value.get("image") or "") or None,
+        ok=bool(value.get("ok")),
+        detail=detail,
+    )
 
 
 def _append(agent_id: str, events: list[IngestEvent]) -> str:
@@ -84,6 +118,11 @@ def _append(agent_id: str, events: list[IngestEvent]) -> str:
         if len(line) > MAX_EVENT_BYTES:
             continue  # Oversized events come from a hostile or broken agent; drop them.
         lines.append(line + "\n")
+        if event.type == "response":
+            try:
+                _record_kill_response(database, agent_id, event.value)
+            except Exception:  # noqa: BLE001 - a bad response event must not drop the batch
+                pass
     if lines:
         with (logs_dir / session_rel).open("a", encoding="utf-8") as handle:
             handle.writelines(lines)
@@ -128,7 +167,7 @@ def agent_hello(request: Request, body: AgentHello = Depends(_hello_agent)) -> d
     database.ensure_agent_session(body.agent_id)
     _touch_capture(body.watching)
     schedule_broadcast({"type": "agent", "agent_id": body.agent_id})
-    return {"agent": agent, **_console_reply(body.agent_id)}
+    return {**_console_reply(body.agent_id), "agent": agent}
 
 
 @router.post("/heartbeat")

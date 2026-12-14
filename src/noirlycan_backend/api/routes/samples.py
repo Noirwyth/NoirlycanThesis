@@ -33,6 +33,10 @@ MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 SAMPLE_SUFFIXES = {".exe", ".dll"}
 SESSION_SUFFIX = ".jsonl"
 ACTIVE_STATUSES = {"queued", "spawned", "running"}
+# Only an undelivered command blocks re-run; "spawned" is terminal on the
+# backend (the agent reports spawned/failed, never "done"), so leaving it in
+# the blocking set would 409 every subsequent run attempt.
+BLOCKING_STATUSES = {"queued", "running"}
 
 router = APIRouter(tags=["samples"])
 
@@ -43,7 +47,7 @@ class RunRequest(BaseModel):
 
 
 class AgentStatus(BaseModel):
-    status: str = Field(pattern="^(spawned|failed)$")
+    status: str = Field(pattern="^(spawned|failed|exited|terminated)$")
     agent_path: str | None = None
     error: str | None = None
 
@@ -146,7 +150,7 @@ def run_sample(
     upload = _get_upload(upload_id)
     if upload["content_kind"] != "executable":
         raise HTTPException(status_code=400, detail="Only executable samples can be run")
-    if upload["status"] in ACTIVE_STATUSES:
+    if upload["status"] in BLOCKING_STATUSES:
         raise HTTPException(status_code=409, detail=f"Sample is already {upload['status']}")
     if not Path(upload["stored_path"]).is_file():
         raise HTTPException(status_code=404, detail="Stored sample file is missing")

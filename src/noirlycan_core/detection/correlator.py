@@ -14,7 +14,7 @@ Pipeline for every new primitive, following the paper's analysis module
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -176,6 +176,10 @@ class Correlator:
         self, event: NetworkConnectionEvent
     ) -> tuple[NetworkConnectionEvent | None, Finding | None]:
         self._expire(event.timestamp)
+        if not event.image:
+            resolved = self.provenance.image_for(event.pid)
+            if resolved:
+                event = replace(event, image=resolved)
         if not self.network_watch.record(event):
             return None, None
         finding = self._findings_by_target.get(event.pid)
@@ -217,13 +221,15 @@ class Correlator:
 
         if not self._passes_paper_rules(primitives, policy, rules_config):
             return None
-        if not _passes_scope_gates(actor_pid, target_pid, rules_config):
-            return None
 
         process = self.provenance.processes_by_pid.get(actor_pid)
         dropped_file = self.provenance.dropped_file_for(process)
         actor_image = self.provenance.image_in_chain(actor_pid, primitives, process)
         target_image = self.provenance.image_in_chain(target_pid, primitives)
+        if not _passes_scope_gates(
+            actor_pid, target_pid, rules_config, actor_image=actor_image, target_image=target_image
+        ):
+            return None
         score, evidence = score_chain(primitives, process, dropped_file)
         bonus, kernel = kernel_evidence(primitives, list(self._accesses.get(key, ())))
         score = min(100, score + bonus)
@@ -310,10 +316,30 @@ class Correlator:
         self.network_watch.expire(now, cutoff)
 
 
-def _passes_scope_gates(actor_pid: int, target_pid: int | None, rules_config: ClassifierRulesConfig) -> bool:
+def _passes_scope_gates(
+    actor_pid: int,
+    target_pid: int | None,
+    rules_config: ClassifierRulesConfig,
+    *,
+    actor_image: str | None = None,
+    target_image: str | None = None,
+) -> bool:
     """Optional analyst filters on self-injection (the paper studies cross-process injection)."""
     if rules_config.ignore_same_process_findings and actor_pid == target_pid:
         return False
     if rules_config.require_cross_process_findings and (target_pid is None or target_pid == actor_pid):
         return False
+    if (
+        rules_config.ignore_same_image_findings
+        and target_pid is not None
+        and actor_pid != target_pid
+        and actor_image
+        and target_image
+        and _image_basename(actor_image) == _image_basename(target_image)
+    ):
+        return False
     return True
+
+
+def _image_basename(path: str) -> str:
+    return str(path).replace("\\", "/").rsplit("/", 1)[-1].strip().lower()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import PureWindowsPath
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -67,5 +68,31 @@ def get_overview(
         str(payload["agents"][0]["id"]) if payload.get("agents") else None
     )
     payload["killed"] = database.list_killed()
+    # Fold kills (manual + auto-kill + kill-on-beacon) into the activity feed so
+    # a mistaken kill is auditable in the same stream as detections.
+    kill_events = [
+        {
+            "type": "KILL",
+            "timestamp": row.get("updated_at") or row.get("killed_at"),
+            "message": " ".join(
+                part
+                for part in (
+                    str(row.get("status") or "").upper(),
+                    f"pid {row.get('pid')}",
+                    f"({PureWindowsPath(str(row.get('image') or 'unknown')).name})",
+                    str(row.get("detail") or ""),
+                )
+                if part
+            ),
+            "agent_id": row.get("agent_id"),
+        }
+        for row in payload["killed"]
+        if not agent_id or row.get("agent_id") == agent_id
+    ]
+    payload["recent_events"] = sorted(
+        [*(payload.get("recent_events") or []), *kill_events],
+        key=lambda event: str(event.get("timestamp") or ""),
+        reverse=True,
+    )[:30]
     payload["permissions"] = database.load_role_permissions().get(user["role"], {})
     return payload

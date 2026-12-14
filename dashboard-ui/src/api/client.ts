@@ -1,4 +1,4 @@
-import type { FindingGroup, OverviewData, Ruleset, User } from "../types";
+import type { FindingGroup, OverviewData, RuleCatalog, Ruleset, User } from "../types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
 const TOKEN_KEY = "noirlycan.console.token";
@@ -129,6 +129,9 @@ export const api = {
   rules() {
     return request<{ rules: Ruleset }>("/api/rules");
   },
+  ruleCatalog() {
+    return request<RuleCatalog>("/api/rules/catalog");
+  },
   saveRules(rules: Ruleset) {
     return request<{ ok: boolean; rules: Ruleset }>("/api/rules", {
       method: "PUT",
@@ -142,6 +145,7 @@ export const api = {
     return request<{
       server: { host: string; port: number; token: string };
       agents: Record<string, unknown>[];
+      auto_kill_enabled?: boolean;
       auto_kill_min_severity?: string;
       desktop_available?: boolean;
       installer_available?: boolean;
@@ -179,14 +183,20 @@ export const api = {
     const q = session ? `?session=${encodeURIComponent(session)}` : "";
     return downloadBlob(`/api/reports/findings.md${q}`, "noirlycan-report.md");
   },
-  saveAutoKillPolicy(min_severity: string) {
+  saveAutoKillPolicy(enabled: boolean, min_severity: string) {
     return request("/api/agents/policy/auto-kill", {
       method: "PUT",
-      body: JSON.stringify({ min_severity }),
+      body: JSON.stringify({ enabled, min_severity }),
     });
   },
   setAgentAutoKill(agentId: string, enabled: boolean) {
     return request(`/api/agents/${encodeURIComponent(agentId)}/auto-kill`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+  setAgentKillOnBeacon(agentId: string, enabled: boolean) {
+    return request(`/api/agents/${encodeURIComponent(agentId)}/kill-on-beacon`, {
       method: "POST",
       body: JSON.stringify({ enabled }),
     });

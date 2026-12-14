@@ -1,4 +1,5 @@
 import { eventKindColor } from "../lib/finding-ui";
+import { fmtTime } from "../lib/time";
 
 function dropBadge(drop: Record<string, unknown>): { label: string; chip: string } {
   const flags = String(drop.flags || drop.verdict || drop.kind || "").toUpperCase();
@@ -56,7 +57,7 @@ export function ActivityView({
                 color: highlighted ? "var(--sev-critical)" : undefined,
               }}
             >
-              <span style={{ color: "var(--dim)" }}>{String(event.timestamp || "").slice(11, 19)}</span>
+              <span style={{ color: "var(--dim)" }}>{fmtTime(event.timestamp)}</span>
               {" · "}
               <span style={{ color: eventKindColor(kind) }}>{kind}</span>
               {" · "}

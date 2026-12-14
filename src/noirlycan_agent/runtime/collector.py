@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from noirlycan_agent.runtime.collector_pid import clear_collector_pid, register_collector_pid
-from noirlycan_agent.runtime.commands import CommandDispatcher, kill_process
+from noirlycan_agent.runtime.commands import CommandDispatcher, terminate
 from noirlycan_agent.runtime.console_client import ConsoleClient
 from noirlycan_agent.runtime.event_sink import BatchUploader, EventSink, JsonlWriter, MirroredWriter
 from noirlycan_agent.runtime.file_intake import FileIntake
@@ -57,6 +57,7 @@ class Tick:
     auto_api_analysis: bool
     auto_static_triage: bool
     auto_attach: bool
+    kill_beacon: bool
     watch_paths: list[str] = field(default_factory=list)
 
 
@@ -85,6 +86,7 @@ class Agent:
             auto_api_analysis=not files_off and config is not None and (config.auto_api_analysis_enabled or self.console is not None),
             auto_static_triage=not files_off and config is not None and config.auto_static_triage_enabled,
             auto_attach=bool(getattr(self.args, "auto_attach_new_processes", False)) or bool(policy and policy.auto_attach),
+            kill_beacon=bool(getattr(self.args, "kill_on_beacon", False)) or bool(policy and policy.auto_kill),
             watch_paths=folders or default_watch_paths(getattr(self.args, "watch_path", [])),
         )
 
@@ -95,8 +97,22 @@ class Agent:
         if tick.auto_attach and self.monitor is not None:
             self.monitor.enable_auto_attach()
 
-    def poll_sensors(self, sysmon: Any, network_pollers: list[Any], *, auto_attach: bool) -> None:
+    def poll_sensors(
+        self,
+        sysmon: Any,
+        network_pollers: list[Any],
+        *,
+        auto_attach: bool,
+        kill_beacon: bool = False,
+    ) -> None:
         raw = bool(getattr(self.args, "raw_events", False))
+        kill_on_beacon = kill_beacon or (
+            self.console is not None
+            and (
+                self.console.agent_kill_on_beacon
+                or self.console.should_auto_kill("CRITICAL")
+            )
+        )
         if sysmon is not None:
             process_sysmon_batch(
                 sysmon,
@@ -107,12 +123,20 @@ class Agent:
                 file_handler=self.intake.on_file,
                 process_handler=self.intake.on_process,
                 raw_events=raw,
+                kill_on_beacon=kill_on_beacon,
             )
         if self.monitor is not None:
-            drain_frida(self.monitor, self.correlator, self.sink, auto_attach=auto_attach, raw_events=raw)
+            drain_frida(
+                self.monitor,
+                self.correlator,
+                self.sink,
+                auto_attach=auto_attach,
+                raw_events=raw,
+                kill_on_beacon=kill_on_beacon,
+            )
         for poller in network_pollers:
             drain = drain_wfp_watch if isinstance(poller, WfpPoller) else drain_tcp_watch
-            drain(poller, self.correlator, self.sink)
+            drain(poller, self.correlator, self.sink, kill_on_beacon=kill_on_beacon)
         if self.console is not None:
             self.commands.dispatch(self.console.poll_commands())
 
@@ -137,7 +161,11 @@ def build_agent(args: argparse.Namespace, *, mode: str) -> Agent:
         raise
     sink: EventSink = local
     if console is not None:
-        sink = MirroredWriter(local, BatchUploader(console.ingest_batch), on_finding=lambda f: _maybe_auto_kill(console, f))
+        sink = MirroredWriter(
+            local,
+            BatchUploader(console.ingest_batch),
+            on_finding=lambda f: _maybe_auto_kill(console, f, sink),
+        )
 
     if logs_dir is not None:
         ensure_classifier_config(logs_dir)
@@ -195,7 +223,12 @@ def run_collector(
                 for event in watcher.drain():
                     agent.intake.on_file(event)
             agent.runner.process_queue(agent.intake.triage_path)
-            agent.poll_sensors(sysmon, network_pollers, auto_attach=tick.auto_attach)
+            agent.poll_sensors(
+                sysmon,
+                network_pollers,
+                auto_attach=tick.auto_attach,
+                kill_beacon=tick.kill_beacon,
+            )
             if agent.console is not None:
                 agent.console.heartbeat(watching=", ".join(agent.intake.watch_paths))
             stop_event.wait(FAST_POLL_SECONDS if agent.correlator.network_watch_pids() else args.poll_interval)
@@ -225,8 +258,14 @@ def run_spawn(args: argparse.Namespace, argv: list[str]) -> int:
         network_pollers.append(WfpPoller())
     try:
         while True:
-            agent.apply(agent.read_tick())
-            agent.poll_sensors(sysmon, network_pollers, auto_attach=True)
+            tick = agent.read_tick()
+            agent.apply(tick)
+            agent.poll_sensors(
+                sysmon,
+                network_pollers,
+                auto_attach=True,
+                kill_beacon=tick.kill_beacon,
+            )
             time.sleep(0.25)
     except KeyboardInterrupt:
         agent.shutdown()
@@ -263,20 +302,44 @@ def _connect_console(args: argparse.Namespace, logs_dir: Path | None, *, mode: s
     return console
 
 
-def _maybe_auto_kill(console: ConsoleClient, finding: Any) -> None:
-    if not isinstance(finding, Finding):
-        return
-    pid, image = finding.target_pid, finding.target_image
-    if (pid is None or pid <= 0) and (finding.evidence or {}).get("auto_kill"):
-        # Signature findings have no victim — the hostile process IS the
-        # actor (e.g. the elevated child of a UAC-bypass parent).
-        pid, image = finding.actor_pid, finding.actor_image
-    if pid is None or pid <= 0:
-        return
-    if console.should_auto_kill(finding.severity.value) and kill_process(
-        pid, expected_image=image
-    ):
-        print(f"[+] Auto-kill executed for PID {pid} ({finding.severity.value})", flush=True)
+def _maybe_auto_kill(console: ConsoleClient, finding: Any, sink: EventSink | None = None) -> None:
+    # Runs inside MirroredWriter.write("finding") — any exception here would
+    # propagate back into the sensor drain and stall collection, so everything
+    # below must be best-effort only.
+    try:
+        if not isinstance(finding, Finding):
+            return
+        pid, image = finding.target_pid, finding.target_image
+        if (pid is None or pid <= 0) and (finding.evidence or {}).get("auto_kill"):
+            # Signature findings have no victim — the hostile process IS the
+            # actor (e.g. the elevated child of a UAC-bypass parent).
+            pid, image = finding.actor_pid, finding.actor_image
+        if pid is None or pid <= 0:
+            return
+        if not console.should_auto_kill(finding.severity.value):
+            return
+        ok, reason = terminate(pid, expected_image=image)
+        # A "response" event surfaces the kill on the console's killed map; the
+        # mirrored sink ships it upstream, so the action is never a silent local kill.
+        if sink is not None:
+            sink.write(
+                "response",
+                {
+                    "action": "auto_kill",
+                    "pid": pid,
+                    "image": image,
+                    "ok": ok,
+                    "reason": reason,
+                    "severity": finding.severity.value,
+                    "rule": (finding.evidence or {}).get("rule") or finding.title,
+                },
+            )
+        if ok:
+            print(f"[+] Auto-kill executed for PID {pid} ({finding.severity.value})", flush=True)
+        else:
+            print(f"[!] Auto-kill PID {pid} failed: {reason}", file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 - never let a kill break the pipeline
+        print(f"[!] Auto-kill error: {exc}", file=sys.stderr, flush=True)
 
 
 def _lock_file_watch_from_cli(args: argparse.Namespace, logs_dir: Path | None) -> None:

@@ -51,6 +51,7 @@ class AutoKillBody(BaseModel):
 
 
 class AutoKillPolicyBody(BaseModel):
+    enabled: bool = True
     min_severity: str = "CRITICAL"
 
 
@@ -85,6 +86,7 @@ def list_agents(user: dict[str, Any] = Depends(require_permission("access"))) ->
     return {
         "server": server,
         "agents": agents,
+        "auto_kill_enabled": database.load_ruleset().auto_kill,
         "auto_kill_min_severity": database.load_ruleset().auto_kill_min_severity,
         "desktop_available": desktop_executable_path().is_file(),
         "installer_available": agent_download_path("installer").is_file(),
@@ -201,9 +203,14 @@ def save_auto_kill_policy(
 ) -> dict[str, Any]:
     database = get_database()
     ruleset = database.load_ruleset()
+    ruleset.auto_kill = body.enabled
     ruleset.auto_kill_min_severity = body.min_severity.upper()
     database.save_ruleset(ruleset)
-    return {"ok": True, "auto_kill_min_severity": ruleset.auto_kill_min_severity}
+    return {
+        "ok": True,
+        "auto_kill": ruleset.auto_kill,
+        "auto_kill_min_severity": ruleset.auto_kill_min_severity,
+    }
 
 
 @router.post("/{agent_id}/auto-kill")
@@ -216,6 +223,18 @@ def set_auto_kill(
     if not database.set_agent_auto_kill(agent_id, body.enabled):
         raise HTTPException(status_code=404, detail="Agent not found")
     return {"ok": True, "agent_id": agent_id, "auto_kill": body.enabled}
+
+
+@router.post("/{agent_id}/kill-on-beacon")
+def set_kill_on_beacon(
+    agent_id: str,
+    body: AutoKillBody,
+    user: dict[str, Any] = Depends(require_permission("access")),
+) -> dict[str, Any]:
+    database = get_database()
+    if not database.set_agent_kill_on_beacon(agent_id, body.enabled):
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return {"ok": True, "agent_id": agent_id, "kill_on_beacon": body.enabled}
 
 
 @router.patch("/{agent_id}")

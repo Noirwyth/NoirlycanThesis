@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+import noirlycan_agent.runtime.commands as commands
 from noirlycan_agent.runtime.commands import CommandDispatcher, kill_process
 from noirlycan_agent.runtime.event_sink import BatchUploader, JsonlWriter, MirroredWriter
 from noirlycan_core.runtime.command_signing import CommandSigner, CommandVerifier
@@ -73,6 +74,13 @@ def test_jsonl_writer_is_thread_safe(tmp_path: Path) -> None:
 def test_kill_refuses_protected_pids() -> None:
     assert kill_process(0) is False
     assert kill_process(4) is False
+
+
+def test_kill_dead_pid_is_exited(monkeypatch) -> None:
+    monkeypatch.setattr(commands, "pid_is_alive", lambda pid: False)
+    ok, reason = commands.terminate(15468, expected_image="Notepad.exe")
+    assert ok is True
+    assert reason == "process already exited"
 
 
 def _signer(tmp_path: Path) -> CommandSigner:

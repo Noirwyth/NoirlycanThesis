@@ -23,6 +23,7 @@ def main(argv: list[str] | None = None) -> int:
         "batch": command_batch,
         "compare": command_compare,
         "replay": command_replay,
+        "sandbox": command_sandbox,
     }
     handler = handlers.get(args.command)
     if handler is None:
@@ -70,6 +71,29 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--minimum-score", type=int, default=50, help="Minimum finding score")
     replay.add_argument("--jsonl", type=Path, help="Session log path (default: logs/session-<timestamp>.jsonl)")
     replay.add_argument("--no-jsonl", action="store_true", help="Do not write a session log")
+
+    sandbox = subparsers.add_parser(
+        "sandbox",
+        help="Detonate one file in a throwaway Windows Sandbox, then replay guest logs",
+    )
+    sandbox.add_argument("path", type=Path, help="Sample to analyse")
+    sandbox.add_argument("--args", default="", help="Arguments passed to the sample")
+    sandbox.add_argument("--dll-export", default="", help="rundll32 entry point for .dll samples")
+    sandbox.add_argument("--timeout", type=int, default=90, help="Seconds the sample runs in-guest")
+    sandbox.add_argument("--wait", type=int, default=None, help="Max seconds to wait for the guest (default timeout+240)")
+    sandbox.add_argument("--memory-mb", type=int, default=0, help="RAM assigned to the sandbox VM")
+    sandbox.add_argument("--network", action="store_true", help="Enable networking (default: isolated)")
+    sandbox.add_argument("--sysmon", type=Path, default=None, help="Sysmon64.exe to stage (default: Sysmon/Sysmon64.exe)")
+    sandbox.add_argument("--sysmon-config", type=Path, default=None, help="Sysmon config to stage (default: configs/sysmon-noirlycan.xml)")
+    sandbox.add_argument("--no-sysmon", action="store_true", help="Do not stage Sysmon")
+    sandbox.add_argument("--stage", type=Path, action="append", default=[], help="Extra file staged next to the sample (repeatable)")
+    sandbox.add_argument("--tag", default="", help="Label appended to the run directory name")
+    sandbox.add_argument("--runs-root", type=Path, default=None, help="Output root (default logs/sandbox_runs)")
+    sandbox.add_argument("--minimum-score", type=int, default=50, help="Minimum finding score")
+    sandbox.add_argument("--no-replay", action="store_true", help="Skip replaying exported .evtx")
+    sandbox.add_argument("--generate-only", action="store_true", help="Stage + write run.wsb without launching")
+    sandbox.add_argument("--local", action="store_true", help="Detonate on the host under Frida instead of Windows Sandbox")
+    sandbox.add_argument("--pcap", action="store_true", help="--local: capture TCP traffic with pktmon -> capture.pcapng (needs elevation)")
     return parser
 
 
@@ -80,6 +104,11 @@ def _add_collector_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-jsonl", action="store_true", help="Do not write a session log")
     parser.add_argument("--raw-events", action="store_true", help="Also log raw Frida messages and Sysmon EID 10 (large)")
     parser.add_argument("--config", type=Path, help="Agent TOML exported from the dashboard")
+    parser.add_argument(
+        "--kill-on-beacon",
+        action="store_true",
+        help="Terminate the process when its outbound connection is flagged as a beacon",
+    )
     parser.add_argument("--server", default="", help="Console host:port")
     parser.add_argument("--token", default="", help="Enrollment token from the dashboard")
     parser.add_argument("--agent-id", default="", help="Agent id registered on the dashboard")
@@ -159,84 +188,70 @@ def command_replay(args: argparse.Namespace) -> int:
     Correlator (process/file context + EID-8 primitives).  Other channels
     (Security/PowerShell) become generic TelemetryEvents for signatures.
     """
-    from noirlycan_agent.runtime.event_sink import JsonlWriter
-    from noirlycan_agent.runtime.pipeline import (
-        emit_signature_findings,
-        get_signature_engine,
-        handle_network_event,
-        print_finding,
-    )
-    from noirlycan_agent.sensors.evtx import iter_evtx_dir
-    from noirlycan_core.detection.correlator import Correlator
-    from noirlycan_core.models import (
-        FileEvent,
-        NetworkConnectionEvent,
-        ProcessEvent,
-        TelemetryEvent,
-    )
-    from noirlycan_core.storage.log_store import new_session_log_path
-    from noirlycan_core.trace.sysmon import (
-        access_from_process_access,
-        primitive_from_remote_thread,
-    )
+    from noirlycan_agent.lab.evtx_replay import print_replay_summary, replay_evtx_dir
 
-    writer = JsonlWriter(
-        None if getattr(args, "no_jsonl", False) else (args.jsonl or new_session_log_path())
-    )
-    logs_dir = writer.path.parent if writer.path is not None else None
-    correlator = Correlator(minimum_score=args.minimum_score, logs_dir=logs_dir)
-    engine = get_signature_engine()
-    source = args.path
-    if not source.exists():
-        print(f"[!] Replay path not found: {source}", file=sys.stderr)
+    if not args.path.exists():
+        print(f"[!] Replay path not found: {args.path}", file=sys.stderr)
         return 2
-    if writer.path is not None:
-        print(f"[+] Logging to {writer.path}")
-
-    counts = {"events": 0, "signature_hits": 0, "findings": 0}
-    per_file: dict[str, int] = {}
-    for file, _xml, event in iter_evtx_dir(source):
-        counts["events"] += 1
-        per_file[file.name] = per_file.get(file.name, 0) + 1
-
-        signature_findings = emit_signature_findings(engine, event, writer)
-        counts["signature_hits"] += len(signature_findings)
-        counts["findings"] += len(signature_findings)
-
-        if isinstance(event, ProcessEvent):
-            writer.write("sysmon", event)
-            correlator.add_process(event)
-        elif isinstance(event, FileEvent):
-            writer.write("file", event)
-            correlator.add_file(event)
-        elif isinstance(event, NetworkConnectionEvent):
-            writer.write("sysmon", event)
-            handle_network_event(
-                event, correlator, writer, signature_findings=signature_findings
-            )
-        elif isinstance(event, TelemetryEvent):
-            writer.write("sysmon", event)
-            correlator.note_sysmon_process_ref(event)
-            access = access_from_process_access(event)
-            if access is not None:
-                correlator.add_process_access(access)
-            primitive = primitive_from_remote_thread(event)
-            if primitive is not None:
-                writer.write("primitive", primitive)
-                for finding in correlator.add_primitive(primitive):
-                    counts["findings"] += 1
-                    writer.write("finding", finding)
-                    print_finding(finding)
-
-    writer.close()
-    print(
-        f"[+] Replay complete: {counts['events']} events "
-        f"({', '.join(f'{k}={v}' for k, v in sorted(per_file.items()))}), "
-        f"{counts['signature_hits']} signature hits, "
-        f"{counts['findings']} findings"
-        + (f" -> {writer.path}" if writer.path else ""),
-        flush=True,
+    result = replay_evtx_dir(
+        args.path,
+        minimum_score=args.minimum_score,
+        jsonl_path=args.jsonl,
+        no_jsonl=args.no_jsonl,
     )
+    print_replay_summary(result)
+    return 0
+
+
+def command_sandbox(args: argparse.Namespace) -> int:
+    """Detonate one file inside a throwaway Windows Sandbox.
+
+    Stages the sample + wsb_guest.ps1 (+ optional Sysmon) into a mapped
+    folder, launches WindowsSandbox.exe with a generated .wsb, waits for
+    the guest's done.flag, then replays the exported .evtx logs through
+    the detection engines and writes report.json / summary.md.
+    """
+    from noirlycan_agent.lab.wsb_sandbox import run_local, run_sandbox
+
+    if args.local:
+        report = run_local(
+            args.path,
+            runs_root=args.runs_root,
+            timeout_seconds=args.timeout,
+            sample_args=args.args,
+            dll_export=args.dll_export,
+            tag=args.tag,
+            minimum_score=args.minimum_score,
+            pcap=args.pcap,
+        )
+        if report.get("error"):
+            print(f"[!] {report['error']}", file=sys.stderr)
+            return 1
+        return 0
+
+    report = run_sandbox(
+        args.path,
+        runs_root=args.runs_root,
+        timeout_seconds=args.timeout,
+        wait_seconds=args.wait,
+        memory_mb=args.memory_mb,
+        network=args.network,
+        sysmon_exe=args.sysmon,
+        sysmon_config=args.sysmon_config,
+        no_sysmon=args.no_sysmon,
+        sample_args=args.args,
+        dll_export=args.dll_export,
+        extra_files=args.stage,
+        tag=args.tag,
+        minimum_score=args.minimum_score,
+        replay=not args.no_replay,
+        launch=not args.generate_only,
+    )
+    if report.get("error"):
+        print(f"[!] {report['error']}", file=sys.stderr)
+        if report.get("wsb"):
+            print(f"    .wsb staged at {report['wsb']} (--generate-only to only stage)")
+        return 1
     return 0
 
 

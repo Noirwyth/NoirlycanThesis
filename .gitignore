@@ -35,3 +35,4 @@ thesis/~$*
 *.sqlite3
 logs/.analysis_queue.json
 logs/.collector.pid
+logs/sandbox_runs/

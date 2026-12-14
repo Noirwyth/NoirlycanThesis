@@ -67,6 +67,7 @@ class ConsoleClient:
         self.policy_version = self.policy.version if self.policy else 0
         self.auto_kill = AutoKillPolicy.from_policy(self.policy) if self.policy else AutoKillPolicy()
         self.agent_auto_kill = False
+        self.agent_kill_on_beacon = False
         self._commands: list[dict[str, Any]] = []
         self._lock = threading.Lock()  # The uploader thread also absorbs responses.
         self._last_heartbeat = 0.0
@@ -168,6 +169,7 @@ class ConsoleClient:
         agent = response.get("agent")
         if isinstance(agent, dict):
             self.agent_auto_kill = bool(agent.get("auto_kill"))
+            self.agent_kill_on_beacon = bool(agent.get("kill_on_beacon"))
         offered = response.get("command_public_key")
         if isinstance(offered, str) and offered:
             if self.verifier is None:

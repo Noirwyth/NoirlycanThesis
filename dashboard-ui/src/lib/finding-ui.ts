@@ -27,6 +27,7 @@ export function opColor(kind: string): string {
 
 export function eventKindColor(kind: string): string {
   const upper = kind.toUpperCase();
+  if (upper.includes("KILL") || upper.includes("TERM")) return "var(--sev-critical)";
   if (upper.includes("EXEC")) return "var(--sev-critical)";
   if (upper.includes("WRITE")) return "var(--op-write)";
   if (upper.includes("ALLOC")) return "var(--op-alloc)";

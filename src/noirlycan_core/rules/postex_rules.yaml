@@ -185,7 +185,7 @@ rules:
       sekurlsa::/lsadump:: verbs incl. CRTP evasive renames (evasive-sam,
       evasive-dcsync, evasive-keys, evasive-pth).
     match:
-      cmdline: '(sekurlsa|lsadump|kerberos|privilege)::|(evasive-)?(sam|dcsync|keys|pth|minidump|trust)|Invoke-(Mimikatz|TheKatz|TheKat)'
+      cmdline: '(sekurlsa|lsadump|kerberos|privilege)::|evasive-(sam|dcsync|keys|pth|minidump|trust)\b|\b(sam|dcsync|keys|pth|minidump|trust)\b|Invoke-(Mimikatz|TheKatz|TheKat)'
 
   - id: cred-safetykatz-loader
     name: SafetyKatz / in-memory dump tool names
@@ -643,3 +643,13 @@ rules:
       sources: [sysmon]
       event_ids: [1]
       cmdline: '(?i)eventvwr(\.exe)?\s+/?c\b|sdclt(\.exe)?\s+/kickoffelev|cmstp(\.exe)?\s+.+\.inf|schtasks(\.exe)?\s+/run.*silentcleanup'
+
+# ---- False-positive suppressions ----
+# Each entry matches the event context (same fields as rules). An optional
+# "rule" glob limits which signature rules it silences. Console-pushed
+# fp_suppressions merge on top of this list.
+suppress: []
+  # - rule: "c2-*"                  # optional: only silence c2-* rules
+  #   image: '(?i)\\ccmexec\.exe$'  # example: SCCM client egress
+  # - rule: "cred-lsass-access"
+  #   image: '(?i)\\procdump64\.exe$'

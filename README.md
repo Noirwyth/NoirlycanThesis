@@ -281,6 +281,37 @@ noirlycan-agent triage C:\Lab\loader.exe
 
 Default log: `logs/session-<timestamp>.jsonl` (override with `--jsonl`).
 
+## Windows Sandbox detonation (no VM setup)
+
+`noirlycan-agent sandbox` automates a throwaway detonation on hosts with the
+**Windows Sandbox** optional feature (Windows 10/11 Pro+): it stages the
+sample, a guest script and Sysmon (if `Sysmon/Sysmon64.exe` exists) into a
+read-only mapped folder, launches `WindowsSandbox.exe` with a generated
+`.wsb`, waits for the guest, then replays the exported `.evtx` channels
+through the same detector used by `replay`/`run`.
+
+```powershell
+# detonate a sample, isolated (no guest networking by default)
+noirlycan-agent sandbox D:\thesis\edu_beacon_lab\ext\SURPRISED_TIMER.exe --timeout 120
+
+# stage only - inspect run.wsb before launching
+noirlycan-agent sandbox sample.exe --generate-only
+
+# DLL entry point + in-guest network
+noirlycan-agent sandbox CONFUSED_DOUBTER.dll --dll-export "DllRegisterServer" --network
+```
+
+Each run lands in `logs/sandbox_runs/<sample>-<ts>/` with
+`report.json` + `summary.md` (static triage, guest status, detection
+summary), `out/evtx/*.evtx` (Sysmon/Security/PowerShell/Defender),
+`out/screenshot_*.png`, `out/dropped/` (new/changed files), `out/netstat.txt`
+and `session.jsonl` (replayed detector session — importable via **Samples**).
+
+Notes: guest steps degrade gracefully if the sandbox user is not elevated
+(Sysmon install and Security-channel export need admin; the report records
+`guest.elevated` and `guest.errors`). `.bin`/shellcode inputs are staged and
+triaged but not executed.
+
 ## Console features
 
 - **Findings** — grouped by actor → target process / injection chain; kill process from dashboard  
@@ -343,6 +374,8 @@ docker-compose.yml
 | `noirlycan-agent triage` | Static PE/hash triage |
 | `noirlycan-agent batch` | Run every EXE in a folder (mini-corpus study) |
 | `noirlycan-agent compare` | Compare with Defender / VirusTotal |
+| `noirlycan-agent sandbox` | Detonate one file in a throwaway Windows Sandbox, replay guest logs |
+| `noirlycan-agent replay` | Replay exported .evtx (sandbox guest logs) through the engines |
 
 ## Development
 

@@ -159,6 +159,7 @@ def aggregate_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     evasion_signals: list[dict[str, Any]] = []
     technique_counts: Counter[str] = Counter()
     networks_by_pid: dict[int, list[dict[str, Any]]] = {}
+    process_info: dict[int, dict[str, Any]] = {}
 
     for event in events:
         event_type = str(event.get("type", "unknown"))
@@ -198,15 +199,18 @@ def aggregate_events(events: list[dict[str, Any]]) -> dict[str, Any]:
                     actor_api_counts.setdefault(str(actor), Counter())[str(api)] += 1
 
         if event_type in {"frida_process", "sysmon"} and value.get("pid") and value.get("image"):
-            processes.append(
-                {
-                    "pid": value.get("pid"),
-                    "image": value.get("image"),
-                    "parent_image": value.get("parent_image"),
-                    "command_line": value.get("command_line"),
-                    "timestamp": timestamp,
-                }
-            )
+            proc_row = {
+                "pid": value.get("pid"),
+                "image": value.get("image"),
+                "parent_image": value.get("parent_image"),
+                "command_line": value.get("command_line"),
+                "timestamp": timestamp,
+            }
+            processes.append(proc_row)
+            # Latest EID 1 wins — used to enrich network rows with the
+            # process context (cmdline/parent) the connection lacks.
+            if value.get("command_line") or value.get("parent_image"):
+                process_info[int(value["pid"])] = proc_row
 
         if event_type == "network":
             pid = value.get("pid")
@@ -230,7 +234,10 @@ def aggregate_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     for finding in deduped_findings:
         target_pid = finding.get("target_pid")
         if target_pid is not None:
-            finding["network"] = networks_by_pid.get(int(target_pid), [])
+            conns = networks_by_pid.get(int(target_pid), [])
+            _enrich_network_rows(conns, process_info.get(int(target_pid)))
+            finding["network"] = conns
+            finding["network_summary"] = _network_summary(conns)
         severity = str(finding.get("severity", "unknown")).lower()
         deduped_severity[severity] += 1
 
@@ -600,7 +607,12 @@ def _normalize_network(value: dict[str, Any], timestamp: str | None) -> dict[str
     destination_ip = value.get("destination_ip")
     destination_hostname = value.get("destination_hostname")
     destination_port = value.get("destination_port")
-    host = destination_hostname or destination_ip
+    # Sysmon writes "-" for unresolvable hostnames — treat as empty.
+    host = (
+        destination_hostname
+        if destination_hostname not in (None, "", "-")
+        else destination_ip
+    )
     endpoint = f"{host}:{destination_port}" if host and destination_port else host
     beacon_candidate = is_external_beacon_candidate(destination_ip, destination_hostname)
     return {
@@ -617,6 +629,46 @@ def _normalize_network(value: dict[str, Any], timestamp: str | None) -> dict[str
         "source": value.get("source"),
         "beacon_candidate": beacon_candidate,
     }
+
+
+def _enrich_network_rows(
+    conns: list[dict[str, Any]], proc: dict[str, Any] | None
+) -> None:
+    """Attach the connecting process's launch context to each network row."""
+    if proc is None:
+        return
+    for conn in conns:
+        conn["command_line"] = proc.get("command_line")
+        conn["parent_image"] = proc.get("parent_image")
+
+
+def _network_summary(conns: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Beacon fingerprint for a watched pid's connection stream.
+
+    Regular, repeated outbound connections to one endpoint are the textbook
+    beacon pattern — surface the cadence so the analyst sees it directly.
+    """
+    if not conns:
+        return None
+    times = sorted(
+        conn["timestamp"] for conn in conns if conn.get("timestamp")
+    )
+    summary: dict[str, Any] = {
+        "count": len(conns),
+        "first_seen": times[0] if times else None,
+        "last_seen": times[-1] if times else None,
+        "established": sum(1 for conn in conns if conn.get("succeeded")),
+    }
+    if len(times) >= 3:
+        try:
+            stamps = [datetime.fromisoformat(str(t)).timestamp() for t in times]
+            deltas = [b - a for a, b in zip(stamps, stamps[1:]) if b >= a]
+            if deltas:
+                deltas.sort()
+                summary["median_interval_s"] = round(deltas[len(deltas) // 2], 1)
+        except (TypeError, ValueError):
+            pass
+    return summary
 
 
 def _extract_primitives(

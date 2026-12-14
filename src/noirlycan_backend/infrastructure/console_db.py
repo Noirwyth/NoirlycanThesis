@@ -23,7 +23,7 @@ from noirlycan_backend.domain.ruleset import Ruleset
 from noirlycan_core.storage.log_store import ensure_logs_dir
 
 
-AGENT_STALE_SECONDS = 15
+AGENT_STALE_SECONDS = 60
 
 
 def effective_agent_status(
@@ -55,6 +55,13 @@ def _utc_now() -> str:
 
 def _utc_before(seconds: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+
+
+def _kill_result_status(ok: bool, detail: str | None) -> str:
+    text = (detail or "").lower()
+    if "already exited" in text or "not found" in text or "no such process" in text:
+        return "exited"
+    return "terminated" if ok else "failed"
 
 
 def _hash_password(password: str, salt: str) -> str:
@@ -184,6 +191,7 @@ class ConsoleDatabase:
                     last_seen TEXT,
                     status TEXT NOT NULL DEFAULT 'offline',
                     auto_kill INTEGER NOT NULL DEFAULT 0,
+                    kill_on_beacon INTEGER NOT NULL DEFAULT 0,
                     enrolled_at TEXT NOT NULL
                 );
 
@@ -255,6 +263,10 @@ class ConsoleDatabase:
         if "ip_address" not in columns:
             connection.execute(
                 "ALTER TABLE console_agents ADD COLUMN ip_address TEXT NOT NULL DEFAULT ''"
+            )
+        if "kill_on_beacon" not in columns:
+            connection.execute(
+                "ALTER TABLE console_agents ADD COLUMN kill_on_beacon INTEGER NOT NULL DEFAULT 0"
             )
         if "enrollment_token" not in columns:
             connection.execute(
@@ -644,7 +656,10 @@ class ConsoleDatabase:
             ).fetchall()
         payload: list[dict[str, Any]] = []
         for row in rows:
-            item = dict(row) | {"auto_kill": bool(row["auto_kill"])}
+            item = dict(row) | {
+                "auto_kill": bool(row["auto_kill"]),
+                "kill_on_beacon": bool(row["kill_on_beacon"]),
+            }
             item["label"] = self.agent_label(item)
             item["enrollment_token"] = str(row["enrollment_token"] or "")
             item["status"] = effective_agent_status(item)
@@ -836,6 +851,28 @@ class ConsoleDatabase:
             )
             return cursor.rowcount > 0
 
+    def set_agent_kill_on_beacon(self, agent_id: str, enabled: bool) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE console_agents SET kill_on_beacon = ? WHERE id = ?",
+                (1 if enabled else 0, agent_id),
+            )
+            return cursor.rowcount > 0
+
+    def agent_flags(self, agent_id: str) -> dict[str, bool]:
+        """Per-agent response toggles delivered in hello/heartbeat replies."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT auto_kill, kill_on_beacon FROM console_agents WHERE id = ?",
+                (agent_id,),
+            ).fetchone()
+        if row is None:
+            return {}
+        return {
+            "auto_kill": bool(row["auto_kill"]),
+            "kill_on_beacon": bool(row["kill_on_beacon"]),
+        }
+
     def rename_agent(self, agent_id: str, display_name: str, *, actor: str | None = None) -> bool:
         label = display_name.strip()
         if not label:
@@ -979,9 +1016,39 @@ class ConsoleDatabase:
             self._audit(connection, actor, "process.kill", {"agent_id": agent_id, "pid": pid, "image": image})
         return command_id
 
+    def record_agent_kill(
+        self,
+        *,
+        agent_id: str,
+        pid: int,
+        image: str | None,
+        ok: bool,
+        detail: str | None,
+    ) -> None:
+        """Agent-initiated kill (auto-kill / kill-on-beacon) reported via a
+        ``response`` ingest event — no console command was ever issued, so the
+        row lands with its final status and no pending command_id."""
+        status = _kill_result_status(ok, detail)
+        now = _utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO console_killed_processes
+                    (pid, agent_id, image, killed_at, status, command_id, detail, updated_at)
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (pid, agent_id, image, now, status, (detail or "")[:300] or None, now),
+            )
+            self._audit(
+                connection,
+                agent_id,
+                f"process.kill.auto.{status}",
+                {"pid": pid, "image": image, "detail": detail},
+            )
+
     def record_command_result(self, agent_id: str, command_id: int, *, ok: bool, detail: str | None) -> bool:
         """Apply an agent-reported outcome. Only the agent that received the command may report it."""
-        status = "terminated" if ok else "failed"
+        status = _kill_result_status(ok, detail)
         with self._connect() as connection:
             cursor = connection.execute(
                 """
@@ -1080,6 +1147,8 @@ class ConsoleDatabase:
             # A command the agent never picked up expires with its signature (10 min).
             if item["status"] == "pending" and str(item["killed_at"]) < expiry:
                 item["status"] = "expired"
+            elif item["status"] in {"failed", "terminated"}:
+                item["status"] = _kill_result_status(item["status"] == "terminated", item.get("detail"))
             result.append(item)
         return result
 

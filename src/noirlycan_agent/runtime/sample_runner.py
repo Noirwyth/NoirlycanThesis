@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
 from noirlycan_agent.runtime.analysis_queue import drain_analysis_queue, enqueue_analysis
+from noirlycan_agent.runtime.collector_pid import pid_is_alive
+from noirlycan_agent.runtime.commands import TERMINATED_PIDS
 from noirlycan_agent.runtime.console_client import ConsoleClient
 from noirlycan_agent.runtime.event_sink import EventSink
 from noirlycan_agent.runtime.pipeline import safe_attach
@@ -58,6 +62,9 @@ class SampleRunner:
         self.console = console
         self._scheduled: set[str] = set()
         self._spawned: set[tuple[str, tuple[str, ...]]] = set()
+        self._watch_lock = threading.Lock()
+        self._exit_watched: dict[int, tuple[int, str]] = {}  # pid -> (upload_id, path)
+        self._watcher_started = False
 
     # -- scheduling ---------------------------------------------------------
 
@@ -111,7 +118,9 @@ class SampleRunner:
     ) -> bool:
         extra = [part for part in (argv or []) if part.strip()]
         key = (norm_path(path), tuple(extra))
-        if key in self._spawned:
+        # Dedup guards auto file-drop re-runs only (upload_id=None). Explicit
+        # console "Run" clicks always spawn, even for a previously-run upload.
+        if upload_id is None and key in self._spawned:
             print(f"[!] {path} already ran with these arguments; skipping", file=sys.stderr, flush=True)
             return False
         resolved = str(Path(path).resolve())
@@ -150,8 +159,33 @@ class SampleRunner:
         self.correlator.add_process(process)
         if upload_id is not None and self.console is not None:
             self.console.report_sample_status(upload_id, "spawned", agent_path=resolved)
+            self._watch_for_exit(pid, upload_id, resolved)
         print(f"[API:RUN] Spawned {' '.join(command_line)} as PID {pid} under Frida hooks", flush=True)
         return True
+
+    def _watch_for_exit(self, pid: int, upload_id: int, path: str) -> None:
+        """Report ``exited``/``terminated`` once the spawned pid is gone, so the
+        console card does not sit on 'spawned' forever."""
+        with self._watch_lock:
+            self._exit_watched[pid] = (upload_id, path)
+            if self._watcher_started:
+                return
+            self._watcher_started = True
+        threading.Thread(target=self._exit_watch_loop, name="sample-exit-watch", daemon=True).start()
+
+    def _exit_watch_loop(self) -> None:
+        while True:
+            time.sleep(1.0)
+            with self._watch_lock:
+                items = list(self._exit_watched.items())
+            for pid, (upload_id, path) in items:
+                if pid_is_alive(pid):
+                    continue
+                with self._watch_lock:
+                    self._exit_watched.pop(pid, None)
+                status = "terminated" if pid in TERMINATED_PIDS else "exited"
+                if self.console is not None:
+                    self.console.report_sample_status(upload_id, status, agent_path=path)
 
     def _failed(self, path: str, argv: list[str], source: str, error: str, upload_id: int | None) -> bool:
         print(f"[!] API analysis failed for {path}: {error}", file=sys.stderr, flush=True)

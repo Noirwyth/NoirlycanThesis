@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, apiUrl } from "../api/client";
 import { agentLabel } from "./AgentBadge";
+import { fmtTime } from "../lib/time";
 
 type AgentRow = Record<string, unknown>;
 
@@ -8,6 +9,7 @@ type Props = {
   data: {
     server: { host: string; port: number; token: string };
     agents: AgentRow[];
+    auto_kill_enabled?: boolean;
     auto_kill_min_severity?: string;
     desktop_available?: boolean;
     installer_available?: boolean;
@@ -25,6 +27,7 @@ export function AgentsView({ data, onReload, onToast }: Props) {
   const [host, setHost] = useState(data.server.host);
   const [port, setPort] = useState(String(data.server.port));
   const [autoKillSev, setAutoKillSev] = useState(data.auto_kill_min_severity || "CRITICAL");
+  const autoKillEnabled = data.auto_kill_enabled ?? false;
   const [copied, setCopied] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
@@ -97,7 +100,7 @@ export function AgentsView({ data, onReload, onToast }: Props) {
   }
 
   return (
-    <div style={{ maxWidth: 1100, display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ width: "100%", maxWidth: "none", display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
         <span
           className="mono"
@@ -227,40 +230,52 @@ export function AgentsView({ data, onReload, onToast }: Props) {
 
       <div className="card">
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
-          <span style={{ fontWeight: 600 }}>Auto-kill when severity ≥</span>
+          <span style={{ fontWeight: 600 }}>Auto-kill</span>
           <select
-            value={autoKillSev}
+            value={autoKillEnabled ? autoKillSev : "OFF"}
             onChange={async (e) => {
-              setAutoKillSev(e.target.value);
-              await api.saveAutoKillPolicy(e.target.value);
+              const value = e.target.value;
+              if (value === "OFF") {
+                await api.saveAutoKillPolicy(false, autoKillSev);
+              } else {
+                setAutoKillSev(value);
+                await api.saveAutoKillPolicy(true, value);
+              }
               onReload();
             }}
           >
+            <option value="OFF">OFF</option>
             {["CRITICAL", "HIGH", "MEDIUM"].map((sev) => (
               <option key={sev} value={sev}>
-                {sev}
+                severity ≥ {sev}
               </option>
             ))}
           </select>
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>
+            Global policy; the per-agent KILL and BCN columns can also enable it per workstation.
+          </span>
         </div>
-        <div
-          className="table-row"
-          style={{
-            gridTemplateColumns: "1.2fr 0.9fr 0.6fr 0.5fr 0.9fr 70px 44px 90px 1.6fr",
-            fontSize: 11,
-            color: "var(--dim)",
-          }}
-        >
-          <span>AGENT</span>
-          <span>TOKEN</span>
-          <span>STATUS</span>
-          <span>MODE</span>
-          <span>WATCHING</span>
-          <span>LAST</span>
-          <span>KILL</span>
-          <span>IP</span>
-          <span>ACTIONS</span>
-        </div>
+        <div style={{ overflowX: "auto" }}>
+          <div style={{ minWidth: 1180 }}>
+            <div
+              className="table-row"
+              style={{
+                gridTemplateColumns: "1.2fr 0.9fr 0.6fr 0.5fr 0.9fr 70px 44px 44px 90px 1.6fr",
+                fontSize: 11,
+                color: "var(--dim)",
+              }}
+            >
+              <span>AGENT</span>
+              <span>TOKEN</span>
+              <span>STATUS</span>
+              <span>MODE</span>
+              <span>WATCHING</span>
+              <span>LAST</span>
+              <span>KILL</span>
+              <span>BCN</span>
+              <span>IP</span>
+              <span>ACTIONS</span>
+            </div>
         {data.agents.map((agent) => {
           const id = String(agent.id || "");
           const isEditing = editingId === id;
@@ -271,7 +286,7 @@ export function AgentsView({ data, onReload, onToast }: Props) {
               key={id}
               className="table-row"
               style={{
-                gridTemplateColumns: "1.2fr 0.9fr 0.6fr 0.5fr 0.9fr 70px 44px 90px 1.6fr",
+                gridTemplateColumns: "1.2fr 0.9fr 0.6fr 0.5fr 0.9fr 70px 44px 44px 90px 1.6fr",
                 alignItems: "center",
               }}
             >
@@ -317,12 +332,19 @@ export function AgentsView({ data, onReload, onToast }: Props) {
               </span>
               <span className="mono">{String(agent.mode || "-")}</span>
               <span className="mono">{String(agent.watching || "-")}</span>
-              <span className="mono">{String(agent.last_seen || "-").slice(11, 19)}</span>
+              <span className="mono" title={String(agent.last_seen || "")}>{fmtTime(agent.last_seen)}</span>
               <label style={{ display: "flex", justifyContent: "center" }}>
                 <input
                   type="checkbox"
                   checked={Boolean(agent.auto_kill)}
                   onChange={(e) => api.setAgentAutoKill(id, e.target.checked).then(onReload)}
+                />
+              </label>
+              <label style={{ display: "flex", justifyContent: "center" }} title="Kill process on beacon outbound connection">
+                <input
+                  type="checkbox"
+                  checked={Boolean(agent.kill_on_beacon)}
+                  onChange={(e) => api.setAgentKillOnBeacon(id, e.target.checked).then(onReload)}
                 />
               </label>
               <span className="mono" style={{ fontSize: 10, color: "var(--dim)" }}>
@@ -396,11 +418,13 @@ export function AgentsView({ data, onReload, onToast }: Props) {
             </div>
           );
         })}
-        {!data.agents.length ? (
-          <div style={{ color: "var(--dim)", paddingTop: 12 }}>
-            No agents registered yet. Create one above, then run its command on the VM.
+            {!data.agents.length ? (
+              <div style={{ color: "var(--dim)", paddingTop: 12 }}>
+                No agents registered yet. Create one above, then run its command on the VM.
+              </div>
+            ) : null}
           </div>
-        ) : null}
+        </div>
       </div>
     </div>
   );

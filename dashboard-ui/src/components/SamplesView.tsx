@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type Sample, type SampleReport } from "../api/client";
+import { fmtDateTime } from "../lib/time";
 
 const COLUMNS = "1.6fr 0.8fr 0.9fr 1fr 1.1fr 220px";
 const ACTIVE = new Set(["queued", "spawned", "running"]);
+// Only an undelivered/in-flight run blocks re-run (mirrors backend
+// BLOCKING_STATUSES); spawned/exited/terminated/failed may run again.
+const BLOCKING = new Set(["queued", "running"]);
 
 function statusColor(status: string): string {
   if (status === "failed") return "var(--sev-critical)";
+  if (status === "terminated") return "var(--sev-high)";
   if (ACTIVE.has(status)) return "var(--sev-high)";
-  if (status === "parsed" || status === "spawned") return "var(--sev-low)";
+  if (status === "parsed" || status === "exited") return "var(--sev-low)";
   return "var(--muted)";
 }
 
@@ -132,13 +137,13 @@ export function SamplesView({
               {sample.status}
             </span>
             <span className="mono">{sample.agent_id || "-"}</span>
-            <span className="mono">{sample.uploaded_at.slice(0, 19).replace("T", " ")}</span>
+            <span className="mono" title={sample.uploaded_at}>{fmtDateTime(sample.uploaded_at)}</span>
             <span style={{ display: "flex", gap: 6 }}>
               {sample.content_kind === "executable" && canRun ? (
                 <button
                   type="button"
                   className="btn-ghost"
-                  disabled={ACTIVE.has(sample.status)}
+                  disabled={BLOCKING.has(sample.status)}
                   onClick={() => run(sample)}
                 >
                   Run

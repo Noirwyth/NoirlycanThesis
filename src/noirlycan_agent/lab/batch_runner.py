@@ -40,6 +40,8 @@ def run_sample_analysis(
     minimum_score: int = 50,
     logs_dir: Path | None = None,
     use_frida: bool = True,
+    sample_args: list[str] | tuple[str, ...] = (),
+    cwd: Path | None = None,
 ) -> dict[str, Any]:
     try:
         import frida
@@ -59,7 +61,9 @@ def run_sample_analysis(
     pid: int | None = None
     error: str | None = None
     try:
-        pid = device.spawn([str(sample_path)])
+        spawn_argv = [str(sample_path), *[a for a in sample_args if str(a).strip()]]
+        kwargs: dict[str, Any] = {"cwd": str(cwd)} if cwd is not None else {}
+        pid = device.spawn(spawn_argv, **kwargs)
         if monitor is not None:
             safe_attach(monitor, pid)
         device.resume(pid)
@@ -86,6 +90,7 @@ def run_sample_analysis(
     report = analyze_session(log_path)
     report["sample"] = str(sample_path)
     report["spawn_pid"] = pid
+    report["spawn_argv"] = spawn_argv
     report["timeout_seconds"] = timeout_seconds
     report["watch_sysmon"] = watch_sysmon
     report["use_frida"] = use_frida

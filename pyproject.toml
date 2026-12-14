@@ -63,5 +63,5 @@ noirlycan-agent-desktop = "noirlycan_agent.desktop:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-noirlycan_agent = ["frida_hooks/*.js"]
+noirlycan_agent = ["frida_hooks/*.js", "lab/*.ps1"]
 noirlycan_core = ["rules/*.yaml"]

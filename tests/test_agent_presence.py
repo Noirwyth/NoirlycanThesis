@@ -39,3 +39,17 @@ def test_mark_agent_offline_on_goodbye(tmp_path: Path) -> None:
     assert database.mark_agent_offline("vm01") is True
     agent = next(item for item in database.list_agents() if item["id"] == "vm01")
     assert agent["status"] == "offline"
+
+
+def test_missing_process_kill_result_is_exited(tmp_path: Path) -> None:
+    database = ConsoleDatabase(tmp_path)
+    command_id = database.record_kill(agent_id="vm01", pid=15468, image="Notepad.exe", actor=None)
+
+    assert database.record_command_result(
+        "vm01",
+        command_id,
+        ok=False,
+        detail='ERROR: The process "15468" not found.',
+    )
+    killed = database.list_killed()
+    assert killed[0]["status"] == "exited"

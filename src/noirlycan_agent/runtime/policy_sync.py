@@ -27,6 +27,13 @@ def apply_runtime_policy(
     """Push dashboard policy into the correlator and Frida hook script."""
     if policy is not None:
         correlator.apply_policy(policy)
+        from noirlycan_agent.runtime.pipeline import get_signature_engine
+
+        engine = get_signature_engine()
+        if engine is not None:
+            engine.set_suppressions(
+                policy.fp_suppressions + engine.base_suppressions
+            )
     if monitor is not None and monitor.reload_policy(policy):
         version = policy.version if policy is not None else 0
         print(f"[+] Frida hooks synced from console policy (v{version})", flush=True)

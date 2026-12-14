@@ -1,16 +1,32 @@
-import { useState } from "react";
-import type { Ruleset } from "../types";
+import { useEffect, useState } from "react";
+import { api } from "../api/client";
+import type { RuleCatalog, Ruleset } from "../types";
 
 const TECHNIQUES = [
   "Process Hollowing (no-unmap)",
   "Process Hollowing",
+  "Process Ghosting",
+  "Process Doppelganging",
   "PE Injection",
   "Shellcode Injection",
   "DLL Injection from Disk",
+  "Reflective DLL Injection",
+  "Manual Mapping",
   "APC Injection",
-  "Thread Execution Hijacking",
   "Early Bird",
+  "Thread Execution Hijacking",
+  "Threadless Inject",
+  "IAT Hooking",
   "Hook Injection",
+  "Fiber Injection",
+  "Threadpool Injection",
+  "PoolParty",
+  "PROPagate",
+  "Enum Callback",
+  "Extra Window Memory",
+  "Atom Injection",
+  "Instrumentation Callback",
+  "Local Self Inject",
   "Custom",
 ];
 
@@ -84,6 +100,111 @@ function ChainStepSelect({
   );
 }
 
+function compactValue(value: unknown): string {
+  if (Array.isArray(value)) return value.map(compactValue).join(", ");
+  if (value && typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>)
+      .map(([key, item]) => `${key}=${compactValue(item)}`)
+      .join("; ");
+  }
+  return String(value ?? "");
+}
+
+function matchSummary(match: Record<string, unknown> | undefined): string {
+  if (!match) return "";
+  return Object.entries(match)
+    .map(([key, value]) => `${key}: ${compactValue(value)}`)
+    .join(" · ");
+}
+
+function ruleMatchesQuery(rule: Record<string, unknown>, query: string): boolean {
+  if (!query) return true;
+  return JSON.stringify(rule).toLowerCase().includes(query);
+}
+
+function CatalogRuleTable({
+  rules,
+  query,
+  kind,
+}: {
+  rules: Record<string, unknown>[];
+  query: string;
+  kind: "postex" | "classifier";
+}) {
+  const filtered = rules.filter((rule) => ruleMatchesQuery(rule, query));
+  return (
+    <div style={{ overflow: "auto", border: "1px solid var(--border)", borderRadius: 10 }}>
+      <div
+        className="mono"
+        style={{
+          display: "grid",
+          gridTemplateColumns: kind === "postex" ? "160px 1.2fr 130px 90px 1.6fr" : "170px 1.1fr 150px 80px 1.8fr",
+          gap: 12,
+          minWidth: 900,
+          padding: "10px 12px",
+          borderBottom: "1px solid var(--border)",
+          color: "var(--dim)",
+          fontSize: 10,
+          letterSpacing: ".06em",
+          background: "var(--hole)",
+        }}
+      >
+        <div>ID</div>
+        <div>{kind === "postex" ? "RULE" : "LABEL"}</div>
+        <div>{kind === "postex" ? "PHASE / MITRE" : "TECHNIQUE / GROUP"}</div>
+        <div>{kind === "postex" ? "SEVERITY" : "STATE"}</div>
+        <div>{kind === "postex" ? "MATCH" : "MATCH / GATES"}</div>
+      </div>
+      <div style={{ minWidth: 900, maxHeight: 420, overflow: "auto" }}>
+        {filtered.map((rule) => {
+          const id = String(rule.id || "");
+          const title = String(rule.name || rule.label || id);
+          const secondary = kind === "postex"
+            ? `${String(rule.phase || "")}${rule.mitre ? ` · ${String(rule.mitre)}` : ""}`
+            : `${String(rule.technique || "")}${rule.group ? ` · ${String(rule.group)}` : ""}`;
+          const state = kind === "postex"
+            ? String(rule.severity || "").toUpperCase()
+            : rule.enabled === false ? "disabled" : "enabled";
+          const summary = kind === "postex"
+            ? matchSummary(rule.match as Record<string, unknown>)
+            : `${String(rule.match_summary || "")}${rule.gate_summary ? ` · ${String(rule.gate_summary)}` : ""}`;
+          return (
+            <div
+              key={`${kind}-${id}`}
+              title={String(rule.description || "")}
+              style={{
+                display: "grid",
+                gridTemplateColumns: kind === "postex" ? "160px 1.2fr 130px 90px 1.6fr" : "170px 1.1fr 150px 80px 1.8fr",
+                gap: 12,
+                padding: "10px 12px",
+                borderBottom: "1px solid var(--border)",
+                fontSize: 12,
+                alignItems: "start",
+              }}
+            >
+              <div className="mono" style={{ color: "var(--accentText)", wordBreak: "break-all" }}>{id}</div>
+              <div style={{ fontWeight: 600 }}>{title}</div>
+              <div className="mono" style={{ color: "var(--dim)", fontSize: 11 }}>{secondary}</div>
+              <div>
+                <span className="chip" style={{ fontSize: 10 }}>
+                  {state}
+                  {kind === "postex" && rule.auto_kill ? " · AK" : ""}
+                </span>
+              </div>
+              <div className="mono" style={{ color: "var(--dim)", fontSize: 11, lineHeight: 1.5 }}>
+                {summary || "—"}
+              </div>
+            </div>
+          );
+        })}
+        {!filtered.length ? (
+          <div style={{ padding: 16, color: "var(--dim)", fontSize: 12.5 }}>Không có rule nào khớp bộ lọc.</div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 type Props = {
   rules: Ruleset;
   onChange: (rules: Ruleset) => void;
@@ -94,6 +215,23 @@ type Props = {
 export function RulesView({ rules, onChange, onSave, onReset }: Props) {
   const [savedFlash, setSavedFlash] = useState(false);
   const [buf, setBuf] = useState<Record<string, string>>({ alloc: "", write: "", exec: "", folder: "", allow: "" });
+  const [catalog, setCatalog] = useState<RuleCatalog | null>(null);
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogQuery, setCatalogQuery] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    api.ruleCatalog()
+      .then((payload) => {
+        if (active) setCatalog(payload);
+      })
+      .catch((error) => {
+        if (active) setCatalogError(error instanceof Error ? error.message : String(error));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   function addApi(bucket: "alloc" | "write" | "exec") {
     const api = buf[bucket]?.trim();
@@ -127,7 +265,7 @@ export function RulesView({ rules, onChange, onSave, onReset }: Props) {
   }
 
   return (
-    <div style={{ maxWidth: 1080, display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ width: "100%", maxWidth: "none", display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
         <span className="badge">ADMIN ONLY</span>
         <span style={{ color: "var(--dim)", fontSize: 12 }}>applied live, no rebuild</span>
@@ -138,7 +276,7 @@ export function RulesView({ rules, onChange, onSave, onReset }: Props) {
         {BUCKETS.map(({ key, label, color }) => (
           <div key={key} className="card">
             <div style={{ fontFamily: "Space Grotesk", fontWeight: 600, color, marginBottom: 12 }}>{label}</div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12, maxHeight: 260, overflow: "auto" }}>
               {rules[key].map((api) => (
                 <span key={api} className="chip">
                   {api}
@@ -162,6 +300,26 @@ export function RulesView({ rules, onChange, onSave, onReset }: Props) {
             </div>
           </div>
         ))}
+      </div>
+
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
+          <div style={{ fontFamily: "Space Grotesk", fontWeight: 600, fontSize: 16 }}>Support sensor hooks</div>
+          <span className="mono" style={{ marginLeft: "auto", color: "var(--dim)", fontSize: 11 }}>
+            {catalog?.hooks.support.length ?? "…"} APIs · read-only
+          </span>
+        </div>
+        <div style={{ fontSize: 12.5, color: "var(--dim)", marginBottom: 12 }}>
+          API quan sát hỗ trợ (spawn, handle, module-load, file/registry/context) đóng vai trò context cho correlation;
+          không tính là primitive alloc/write/execute.
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, maxHeight: 180, overflow: "auto" }}>
+          {(catalog?.hooks.support || []).map((name) => (
+            <span key={name} className="chip" style={{ opacity: 0.78 }}>
+              {name}
+            </span>
+          ))}
+        </div>
       </div>
 
       <div className="card">
@@ -438,6 +596,74 @@ export function RulesView({ rules, onChange, onSave, onReset }: Props) {
         </div>
       </div>
 
+      <div className="card">
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
+          <div style={{ fontFamily: "Space Grotesk", fontWeight: 600, fontSize: 16 }}>Detection rule catalog</div>
+          <span style={{ color: "var(--dim)", fontSize: 12 }}>read-only · loaded from agent/core catalogs</span>
+          <input
+            className="field-input mono"
+            style={{ margin: 0, marginLeft: "auto", width: 280 }}
+            placeholder="Filter rule, MITRE, API, phase…"
+            value={catalogQuery}
+            onChange={(e) => setCatalogQuery(e.target.value.toLowerCase())}
+          />
+        </div>
+        {catalogError ? (
+          <div style={{ color: "var(--op-write)", fontSize: 12.5 }}>Không tải được catalog: {catalogError}</div>
+        ) : null}
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
+          <span className="chip">{catalog?.counts.primitive_hooks ?? "…"} primitive APIs</span>
+          <span className="chip">{catalog?.counts.support_hooks ?? "…"} support hooks</span>
+          <span className="chip">{catalog?.counts.postex_rules ?? "…"} post-exploitation signatures</span>
+          <span className="chip">
+            {(catalog?.classifier.rules.length || 0) + (catalog?.classifier.custom_rules.length || 0)} classifier rules
+          </span>
+          <span className="chip">{catalog?.postex_suppressions.length ?? "…"} FP suppressions</span>
+        </div>
+        <details open style={{ marginBottom: 12 }}>
+          <summary style={{ cursor: "pointer", fontWeight: 600, marginBottom: 10 }}>
+            Post-exploitation signatures
+          </summary>
+          <CatalogRuleTable rules={catalog?.postex_rules || []} query={catalogQuery} kind="postex" />
+        </details>
+        <details open style={{ marginBottom: 12 }}>
+          <summary style={{ cursor: "pointer", fontWeight: 600, marginBottom: 10 }}>
+            Technique classifier rules
+          </summary>
+          <CatalogRuleTable
+            rules={[...(catalog?.classifier.rules || []), ...(catalog?.classifier.custom_rules || [])]}
+            query={catalogQuery}
+            kind="classifier"
+          />
+        </details>
+        <details>
+          <summary style={{ cursor: "pointer", fontWeight: 600, marginBottom: 10 }}>
+            FP suppression rules
+          </summary>
+          <div style={{ display: "grid", gap: 8 }}>
+            {(catalog?.postex_suppressions || []).map((item, index) => (
+              <div
+                key={index}
+                className="mono"
+                style={{
+                  padding: "9px 11px",
+                  border: "1px solid var(--border)",
+                  borderRadius: 8,
+                  background: "var(--hole)",
+                  fontSize: 11,
+                  color: "var(--dim)",
+                }}
+              >
+                {matchSummary(item)}
+              </div>
+            ))}
+            {!catalog?.postex_suppressions.length ? (
+              <div style={{ color: "var(--dim)", fontSize: 12.5 }}>Không có suppression nào.</div>
+            ) : null}
+          </div>
+        </details>
+      </div>
+
       <div className="card" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
         <div>
           <div style={{ fontWeight: 600, marginBottom: 12 }}>Watched folders</div>
@@ -474,6 +700,14 @@ export function RulesView({ rules, onChange, onSave, onReset }: Props) {
           <label style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
             <input type="checkbox" checked={rules.beacon} onChange={(e) => onChange({ ...rules, beacon: e.target.checked })} />
             Flag non-private destinations
+          </label>
+          <label style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+            <input
+              type="checkbox"
+              checked={Boolean(rules.beacon_private)}
+              onChange={(e) => onChange({ ...rules, beacon_private: e.target.checked })}
+            />
+            Include private/LAN destinations (lab C2)
           </label>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
             {rules.allowlist.map((cidr) => (

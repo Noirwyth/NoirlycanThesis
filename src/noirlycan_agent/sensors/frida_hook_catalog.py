@@ -398,7 +398,8 @@ for _export in sorted(REPO_REQUIRED_APIS):
     )
 
 
-def _catalog_hooks() -> list[HookSpec]:
+def hook_catalog() -> list[HookSpec]:
+    """Merged hook catalog for policy generation, tests and the console."""
     seen: set[tuple[str, str]] = set()
     merged: list[HookSpec] = []
     for spec in (*ALL_HOOKS, *EXTRA_HOOKS, *_ZW_ALIAS_HOOKS):
@@ -408,6 +409,10 @@ def _catalog_hooks() -> list[HookSpec]:
         seen.add(key)
         merged.append(spec)
     return merged
+
+
+def _catalog_hooks() -> list[HookSpec]:
+    return hook_catalog()
 
 
 def _normalize_nt(name: str) -> str:

@@ -26,6 +26,10 @@ _PROTECTED_IMAGES = frozenset(
 )
 _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 
+# PIDs this agent terminated itself — console kill command, auto-kill, or
+# kill-on-beacon. Lets the sample watcher report "terminated" vs "exited".
+TERMINATED_PIDS: set[int] = set()
+
 
 def kill_process(pid: int, *, expected_image: str | None = None) -> bool:
     return terminate(pid, expected_image=expected_image)[0]
@@ -38,6 +42,8 @@ def terminate(pid: int, *, expected_image: str | None = None) -> tuple[bool, str
     """
     if pid in _PROTECTED_PIDS or pid in {os.getpid(), os.getppid()}:
         return False, "protected pid"
+    if not pid_is_alive(pid):
+        return True, "process already exited"
     actual = image_for_pid(pid)
     if actual and PureWindowsPath(actual).name.lower() in _PROTECTED_IMAGES:
         return False, f"system process {PureWindowsPath(actual).name}"
@@ -55,7 +61,10 @@ def terminate(pid: int, *, expected_image: str | None = None) -> tuple[bool, str
             os.kill(pid, 15)
         except OSError as exc:
             return False, str(exc)
-    return (True, "terminated") if not _pid_exists(pid) else (False, "process still running after kill")
+    if _pid_exists(pid):
+        return False, "process still running after kill"
+    TERMINATED_PIDS.add(pid)
+    return True, "terminated"
 
 
 def _pid_exists(pid: int, attempts: int = 10) -> bool:

@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import { AgentBadge } from "./AgentBadge";
 import { ApiChainList, TagChips, findingTagsFromRecord } from "./FindingBits";
 import { flowLabel } from "../lib/finding-ui";
+import { fmtDateTime } from "../lib/time";
 import { KillControl } from "./KillControl";
 import type { KillState } from "../types";
 
@@ -188,7 +189,13 @@ export function FindingModal({ member, canReport, canDel, canKill, killState, on
           <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8, lineHeight: 1.5 }}>{description}</div>
         ) : null}
         <div className="mono" style={{ fontSize: 11, color: "var(--dim)", marginBottom: 16 }}>
-          {String(member.time || "")}
+          {fmtDateTime(member.time)}
+          {member.hostname || member.agent_id || finding.agent_id ? (
+            <span style={{ marginLeft: 10 }}>
+              · agent: {String(member.hostname || member.agent_id || finding.agent_id)}
+              {member.agent_id || finding.agent_id ? ` (${String(member.agent_id || finding.agent_id)})` : ""}
+            </span>
+          ) : null}
         </div>
 
         {/* Flow diagram */}

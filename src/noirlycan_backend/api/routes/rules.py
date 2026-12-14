@@ -1,15 +1,24 @@
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
+from noirlycan_agent.sensors.frida_hook_catalog import hook_catalog
 from noirlycan_backend.api.auth import require_permission
 from noirlycan_backend.api.deps import get_database, get_logs_dir
 from noirlycan_backend.domain.ruleset import Ruleset, ruleset_to_toml
-from noirlycan_core.classification.config import load_classifier_config
+from noirlycan_core.classification.config import (
+    classifier_rules_payload,
+    load_classifier_config,
+)
+from noirlycan_core.detection.signatures import (
+    load_postex_rules,
+    load_postex_suppressions,
+)
 from noirlycan_core.runtime.agent_policy import load_agent_policy
 
 router = APIRouter(prefix="/rules", tags=["rules"])
@@ -42,6 +51,32 @@ def get_rules(user: dict[str, Any] = Depends(require_permission("rules"))) -> di
         "rules": _effective_correlation_rules(ruleset, logs_dir),
         "saved": True,
         "version": database.active_ruleset_version(),
+    }
+
+
+@router.get("/catalog")
+def get_rule_catalog(user: dict[str, Any] = Depends(require_permission("rules"))) -> dict[str, Any]:
+    """Read-only rule coverage catalog shown below the editable correlation ruleset."""
+    logs_dir = get_logs_dir()
+    hooks = {"alloc": [], "write": [], "exec": [], "support": []}
+    for spec in hook_catalog():
+        key = spec.bucket or "support"
+        hooks[key].append(spec.export)
+    for key, values in hooks.items():
+        hooks[key] = sorted(set(values))
+
+    postex_rules = [asdict(rule) for rule in load_postex_rules()]
+    return {
+        "hooks": hooks,
+        "postex_rules": postex_rules,
+        "postex_suppressions": load_postex_suppressions(),
+        "classifier": classifier_rules_payload(logs_dir),
+        "counts": {
+            "primitive_hooks": sum(len(hooks[key]) for key in ("alloc", "write", "exec")),
+            "support_hooks": len(hooks["support"]),
+            "postex_rules": len(postex_rules),
+            "classifier_rules": len(classifier_rules_payload(logs_dir).get("rules") or []),
+        },
     }
 
 

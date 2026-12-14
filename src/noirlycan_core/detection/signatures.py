@@ -44,6 +44,7 @@ the same JSONL/dashboard path as correlated injection findings.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -114,6 +115,19 @@ def _load_yaml_document() -> dict[str, Any]:
     if not isinstance(document, dict):
         return {}
     return document
+
+
+def load_postex_suppressions() -> list[dict[str, Any]]:
+    """FP suppressions from ``postex_rules.yaml`` ``suppress:`` section.
+
+    Each entry is a match-dict applied to the event context; an optional
+    ``rule`` glob limits which signature rules it silences.
+    """
+    document = _load_yaml_document()
+    raw = document.get("suppress")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
 
 
 def load_postex_rules() -> list[PostexRule]:
@@ -320,6 +334,50 @@ def _rule_matches(rule: PostexRule, ctx: dict[str, Any]) -> bool:
     return True
 
 
+# Fields an FP suppression may match on — same ctx keys as rule matching.
+_SUPPRESS_FIELDS = (
+    "image",
+    "parent_image",
+    "cmdline",
+    "integrity",
+    "filename",
+    "dest_host",
+    "target_image",
+    "target_object",
+    "target_filename",
+    "pipe_name",
+)
+
+_SUPPRESS_CTX = {
+    "image": lambda c: c["image"],
+    "parent_image": lambda c: c["parent_image"],
+    "cmdline": lambda c: c["cmdline"],
+    "integrity": lambda c: c.get("integrity"),
+    "filename": lambda c: c.get("filename"),
+    "dest_host": lambda c: c["details"].get("DestinationHostname")
+    or c["details"].get("DestinationIp"),
+    "target_image": lambda c: _detail(c["details"], "TargetImage", "target_image"),
+    "target_object": lambda c: _detail(c["details"], "TargetObject", "target_object"),
+    "target_filename": lambda c: _detail(c["details"], "TargetFilename", "target_filename"),
+    "pipe_name": lambda c: _detail(c["details"], "PipeName", "pipe_name"),
+}
+
+
+def _is_suppressed(
+    rule_id: str, ctx: dict[str, Any], suppressions: list[dict[str, Any]]
+) -> bool:
+    for entry in suppressions:
+        glob = entry.get("rule")
+        if glob and not fnmatch.fnmatch(rule_id, str(glob)):
+            continue
+        fields = {k: v for k, v in entry.items() if k in _SUPPRESS_FIELDS}
+        if not fields:
+            continue
+        if all(_search(str(pattern), _SUPPRESS_CTX[key](ctx)) for key, pattern in fields.items()):
+            return True
+    return False
+
+
 class SignatureEngine:
     """Match post-exploitation signature rules against telemetry events.
 
@@ -336,7 +394,15 @@ class SignatureEngine:
         self.rules = list(rules) if rules is not None else load_postex_rules()
         self.dedup_seconds = dedup_seconds
         self.hits: dict[str, int] = {}
+        # yaml ``suppress:`` entries are the baseline; console pushes merge
+        # on top via set_suppressions (ruleset fp_suppressions + baseline).
+        self.base_suppressions: list[dict[str, Any]] = load_postex_suppressions()
+        self.suppressions: list[dict[str, Any]] = list(self.base_suppressions)
         self._emitted: dict[tuple[str, str, str], tuple[float, int]] = {}
+
+    def set_suppressions(self, suppressions: Iterable[dict[str, Any]]) -> None:
+        """Console-pushed FP suppressions (ruleset ``fp_suppressions``)."""
+        self.suppressions = list(suppressions)
 
     def match(self, event: object) -> list[Finding]:
         ctx = _event_context(event)
@@ -347,6 +413,8 @@ class SignatureEngine:
         findings: list[Finding] = []
         for rule in self.rules:
             if not _rule_matches(rule, ctx):
+                continue
+            if _is_suppressed(rule.id, ctx, self.suppressions):
                 continue
             self.hits[rule.id] = self.hits.get(rule.id, 0) + 1
             key = (

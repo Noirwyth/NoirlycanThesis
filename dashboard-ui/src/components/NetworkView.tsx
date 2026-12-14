@@ -1,4 +1,8 @@
 import { useState } from "react";
+import type { KillState } from "../types";
+import { agentLabel } from "./AgentBadge";
+import { fmtTime } from "../lib/time";
+import { KillControl } from "./KillControl";
 
 function SourceBadge({ source }: { source: string | undefined }) {
   const label = (source || "unknown").toUpperCase();
@@ -107,15 +111,35 @@ export function NetworkView({
   network,
   beacons: _beacons,
   searchQuery,
+  agents,
+  selectedAgentId,
+  canKill,
+  killed,
+  onAgentChange,
+  onKill,
 }: {
   network: Record<string, unknown>[];
   beacons: Record<string, unknown>[];
   searchQuery: string;
+  agents: Record<string, unknown>[];
+  selectedAgentId: string;
+  canKill: boolean;
+  killed: Map<number, KillState>;
+  onAgentChange: (agentId: string) => void;
+  onKill: (pid: number, image?: string, agentId?: string) => void;
 }) {
   const [expanded, setExpanded] = useState<number | null>(null);
 
   const sources = new Set(network.map((row) => String(row.source || "unknown").toUpperCase()));
   const pids = new Set(network.map((row) => row.pid).filter(Boolean));
+  const agentOptions = agents
+    .map((agent) => ({
+      id: String(agent.id || agent.agent_id || ""),
+      label: agentLabel(agent, String(agent.id || agent.agent_id || "agent")),
+      status: String(agent.status || ""),
+    }))
+    .filter((agent) => agent.id);
+  const effectiveAgentId = selectedAgentId || agentOptions[0]?.id || "";
   const totalOk = network.filter((row) => row.succeeded === true).length;
   const totalFail = network.filter((row) => row.succeeded === false).length;
   const totalPending = network.length - totalOk - totalFail;
@@ -149,13 +173,25 @@ export function NetworkView({
       </div>
 
       {/* Sources active */}
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
         <span style={{ fontSize: 11, color: "var(--dim)", letterSpacing: ".06em" }}>SOURCES:</span>
         {sources.size > 0 ? (
           [...sources].map((src) => <SourceBadge key={src} source={src} />)
         ) : (
           <span style={{ fontSize: 11, color: "var(--dim)" }}>none</span>
         )}
+        {canKill && agentOptions.length ? (
+          <label className="mono" style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: "var(--muted)" }}>
+            Target agent
+            <select value={effectiveAgentId} onChange={(event) => onAgentChange(event.target.value)} style={{ minWidth: 170 }}>
+              {agentOptions.map((agent) => (
+                <option key={agent.id} value={agent.id}>
+                  {agent.label}{agent.status ? ` · ${agent.status}` : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
       </div>
 
       {/* Post-finding network activity grouped by PID */}
@@ -165,8 +201,26 @@ export function NetworkView({
             const first = conns[0];
             const image = String(first.image || first.process || "unknown");
             const name = image.split(/[/\\]/).pop() || image;
+            const pidNum = Number(pid);
             const okCount = conns.filter((c) => c.succeeded === true).length;
             const failCount = conns.filter((c) => c.succeeded === false).length;
+            const merged: { conn: (typeof conns)[number]; dest: string; count: number }[] = [];
+            const seen = new Map<string, number>();
+            for (const conn of conns) {
+              const dest = String(
+                conn.endpoint || conn.destination || conn.remote_address ||
+                  [conn.destination_hostname || conn.destination_ip, conn.destination_port].filter(Boolean).join(":") ||
+                  "unknown",
+              );
+              const key = `${dest}|${conn.protocol}|${conn.source}|${conn.succeeded}`;
+              const idx = seen.get(key);
+              if (idx === undefined) {
+                seen.set(key, merged.length);
+                merged.push({ conn, dest, count: 1 });
+              } else {
+                merged[idx].count += 1;
+              }
+            }
             return (
               <div
                 key={pid}
@@ -195,7 +249,15 @@ export function NetworkView({
                   <span className="mono" style={{ fontSize: 13, fontWeight: 600 }}>{name}</span>
                   <span className="mono" style={{ fontSize: 11, color: "var(--dim)" }}>PID {pid}</span>
                   <span style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center", fontSize: 11, color: "var(--dim)" }}>
+                    {pidNum > 0 ? (
+                      <KillControl
+                        state={killed.get(pidNum)}
+                        canKill={canKill}
+                        onKill={() => onKill(pidNum, name, effectiveAgentId || undefined)}
+                      />
+                    ) : null}
                     <span>{conns.length} observation{conns.length !== 1 ? "s" : ""}</span>
+                    {merged.length !== conns.length ? <span>· {merged.length} unique</span> : null}
                     {okCount > 0 ? <span style={{ color: "var(--sev-low)" }}>{okCount} established</span> : null}
                     {failCount > 0 ? <span style={{ color: "var(--sev-critical)" }}>{failCount} not established</span> : null}
                   </span>
@@ -204,39 +266,37 @@ export function NetworkView({
                   Watched target PID network observations
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {conns.slice(0, 4).map((conn, i) => {
-                    const dest = conn.endpoint || conn.destination || conn.remote_address ||
-                      [conn.destination_hostname || conn.destination_ip, conn.destination_port].filter(Boolean).join(":") ||
-                      "unknown";
-                    return (
-                      <div
-                        key={i}
-                        className="mono"
-                        style={{
-                          background: "var(--hole)",
-                          border: "1px solid var(--border)",
-                          borderRadius: 8,
-                          padding: "6px 10px",
-                          fontSize: 12,
-                          display: "grid",
-                          gridTemplateColumns: "minmax(180px,1fr) 110px 82px 70px",
-                          gap: 8,
-                          alignItems: "center",
-                        }}
-                      >
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{String(dest)}</span>
-                        <span style={{ color: "var(--dim)", fontSize: 10, whiteSpace: "nowrap" }}>{String(conn.protocol || "")}</span>
-                        <SourceBadge source={conn.source as string | undefined} />
-                        <ResultBadge
-                          succeeded={conn.succeeded as boolean | null | undefined}
-                          protocol={conn.protocol}
-                        />
-                      </div>
-                    );
-                  })}
-                  {conns.length > 4 ? (
+                  {merged.slice(0, 4).map((item, i) => (
+                    <div
+                      key={i}
+                      className="mono"
+                      style={{
+                        background: "var(--hole)",
+                        border: "1px solid var(--border)",
+                        borderRadius: 8,
+                        padding: "6px 10px",
+                        fontSize: 12,
+                        display: "grid",
+                        gridTemplateColumns: "minmax(180px,1fr) 110px 82px 70px",
+                        gap: 8,
+                        alignItems: "center",
+                      }}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {item.dest}
+                        {item.count > 1 ? <span style={{ color: "var(--sev-high)", fontWeight: 700 }}> ×{item.count}</span> : null}
+                      </span>
+                      <span style={{ color: "var(--dim)", fontSize: 10, whiteSpace: "nowrap" }}>{String(item.conn.protocol || "")}</span>
+                      <SourceBadge source={item.conn.source as string | undefined} />
+                      <ResultBadge
+                        succeeded={item.conn.succeeded as boolean | null | undefined}
+                        protocol={item.conn.protocol}
+                      />
+                    </div>
+                  ))}
+                  {merged.length > 4 ? (
                     <div className="mono" style={{ fontSize: 11, color: "var(--dim)", padding: "2px 0" }}>
-                      +{conns.length - 4} more
+                      +{merged.length - 4} more
                     </div>
                   ) : null}
                 </div>
@@ -302,7 +362,7 @@ export function NetworkView({
             const proto = row.protocol || "-";
             const succeeded = row.succeeded as boolean | null | undefined;
             const ts = String(row.timestamp || "");
-            const timeStr = ts.length >= 19 ? ts.slice(11, 19) : ts.slice(0, 8) || "-";
+            const timeStr = fmtTime(ts);
 
             return (
               <div

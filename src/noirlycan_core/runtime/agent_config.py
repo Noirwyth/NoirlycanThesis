@@ -12,6 +12,7 @@ class AgentConfig:
     command_key: str = ""
     watch_sysmon: bool = True
     auto_attach_new_processes: bool = True
+    kill_on_beacon: bool = False
 
 
 def _parse_bool(value: str, default: bool) -> bool:
@@ -60,6 +61,10 @@ def load_agent_config(path: Path | str) -> AgentConfig:
             run.get("auto_attach_new_processes", run.get("auto_attach", "true")),
             True,
         ),
+        kill_on_beacon=_parse_bool(
+            run.get("kill_on_beacon", run.get("auto_kill_beacon", "false")),
+            False,
+        ),
     )
 
 
@@ -76,3 +81,5 @@ def apply_agent_config(args, config: AgentConfig) -> None:
         args.watch_sysmon = True
     if config.auto_attach_new_processes and not getattr(args, "auto_attach_new_processes", False):
         args.auto_attach_new_processes = True
+    if config.kill_on_beacon and not getattr(args, "kill_on_beacon", False):
+        args.kill_on_beacon = True

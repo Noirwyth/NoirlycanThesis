@@ -50,6 +50,7 @@ class ClassifierRulesConfig:
     minimum_operational_kinds: int = 2
     require_cross_process_findings: bool = False
     ignore_same_process_findings: bool = False
+    ignore_same_image_findings: bool = False
     disabled_rules: list[str] = field(default_factory=list)
     rule_settings: dict[str, RuleSettings] = field(default_factory=dict)
     custom_rules: list[CustomRule] = field(default_factory=list)
@@ -120,7 +121,7 @@ def update_classifier_config(config: ClassifierRulesConfig, body: dict[str, Any]
         config.minimum_operational_kinds = _clamp_int(
             body["minimum_operational_kinds"], 2, 3, "minimum_operational_kinds"
         )
-    for flag in ("classification_enabled", "require_cross_process_findings", "ignore_same_process_findings"):
+    for flag in ("classification_enabled", "require_cross_process_findings", "ignore_same_process_findings", "ignore_same_image_findings"):
         if flag in body:
             setattr(config, flag, bool(body[flag]))
     if "disabled_rules" in body:
@@ -212,6 +213,7 @@ def load_classifier_config(logs_dir: Path | str | None = None) -> ClassifierRule
         minimum_operational_kinds=minimum_operational_kinds,
         require_cross_process_findings=bool(raw.get("require_cross_process_findings", False)),
         ignore_same_process_findings=bool(raw.get("ignore_same_process_findings", False)),
+        ignore_same_image_findings=bool(raw.get("ignore_same_image_findings", False)),
         disabled_rules=[str(item) for item in disabled if str(item).strip()],
         rule_settings=rule_settings,
         custom_rules=custom_rules,
@@ -228,6 +230,7 @@ def save_classifier_config(config: ClassifierRulesConfig, logs_dir: Path | str |
         "minimum_operational_kinds": config.minimum_operational_kinds,
         "require_cross_process_findings": config.require_cross_process_findings,
         "ignore_same_process_findings": config.ignore_same_process_findings,
+        "ignore_same_image_findings": config.ignore_same_image_findings,
         "disabled_rules": list(config.disabled_rules),
         "rule_settings": {
             rule_id: asdict(settings) for rule_id, settings in config.rule_settings.items()
@@ -316,6 +319,7 @@ def classifier_rules_payload(
         "minimum_operational_kinds": config.minimum_operational_kinds,
         "require_cross_process_findings": config.require_cross_process_findings,
         "ignore_same_process_findings": config.ignore_same_process_findings,
+        "ignore_same_image_findings": config.ignore_same_image_findings,
         "disabled_rules": list(config.disabled_rules),
         "updated_at": config.updated_at,
         "rules": enriched,

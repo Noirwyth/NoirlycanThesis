@@ -14,6 +14,7 @@ import { SamplesView } from "./components/SamplesView";
 import { useLiveSocket } from "./hooks/useLiveSocket";
 import { baseName, collectTags, flowLabel, groupTargetLabel, primitiveBarHeight, severityDonut } from "./lib/finding-ui";
 import { filterFindingGroups, filterRecords, matchesSearch, normalizeSearch } from "./lib/search";
+import { fmtTime } from "./lib/time";
 import { applyTheme, readStoredTheme, type Theme } from "./lib/theme";
 import type { FindingGroup, FindingMember, KillState, OverviewData, Permissions, Ruleset, TabId, User } from "./types";
 
@@ -211,7 +212,7 @@ function OverviewView({
                 </span>
                 <div style={{ marginLeft: "auto", display: "flex", gap: 12, alignItems: "center" }}>
                   <span className="mono" style={{ fontSize: 11, color: "var(--dim)" }}>
-                    {String(critical.timestamp || "").slice(11, 19)}
+                    {fmtTime(critical.timestamp)}
                   </span>
                   {pid ? (
                     <KillControl
@@ -390,7 +391,7 @@ function OverviewView({
                       {baseName(group.source)} <span style={{ color: "var(--dim)" }}>→</span> {baseName(group.victim)}
                     </span>
                     <span className="mono" style={{ fontSize: 11, color: "var(--dim)" }}>
-                      {String(member.time || "").slice(11, 19)}
+                      {fmtTime(member.time)}
                     </span>
                   </div>
                 ))}
@@ -453,6 +454,7 @@ function FindingsView({
           <div className="group-header">
             <div className="group-header-top">
               <SevBadge severity={group.top_severity} />
+              <AgentBadge agentId={group.agent_id} hostname={group.hostname} />
               <div className="group-header-body">
                 <div className="mono" style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.45 }}>
                   <span style={{ color: "var(--muted)" }} title={group.source}>{baseName(group.source)}</span>
@@ -497,7 +499,7 @@ function FindingsView({
               </span>
               <span className="mono" style={{ color: "var(--muted)", fontSize: 12 }}>{String(member.primitives ?? "—")}</span>
               <span className="mono" style={{ fontSize: 11, color: "var(--dim)" }}>
-                {String(member.time || "").slice(11, 19)}
+                {fmtTime(member.time)}
               </span>
               {canDel ? (
                 <button
@@ -968,6 +970,12 @@ export default function App() {
                 network={(searchActive ? filteredNetwork : (scopedOverview?.network as Record<string, unknown>[] | undefined) || [])}
                 beacons={(scopedOverview?.beacons as Record<string, unknown>[] | undefined) || []}
                 searchQuery={searchQuery}
+                agents={(overview?.agents || agentsData?.agents || []) as Record<string, unknown>[]}
+                selectedAgentId={agentId}
+                canKill={can(perms, "kill")}
+                killed={killed}
+                onAgentChange={setAgentId}
+                onKill={handleKill}
               />
             ) : null}
             {tab === "rules" && rules ? (

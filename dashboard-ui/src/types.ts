@@ -60,7 +60,7 @@ export interface AgentStat {
   beacons: number;
 }
 
-export type KillStatus = "pending" | "terminated" | "failed" | "expired";
+export type KillStatus = "pending" | "terminated" | "failed" | "expired" | "exited";
 
 export interface KillState {
   status: KillStatus;
@@ -108,6 +108,7 @@ export interface Ruleset {
   net_watch: number;
   auto_attach: boolean;
   beacon: boolean;
+  beacon_private?: boolean;
   folders: string[];
   allowlist: string[];
   sev: { cond: string; s: string }[];
@@ -120,4 +121,16 @@ export interface Ruleset {
   };
   auto_kill?: boolean;
   auto_kill_min_severity?: string;
+}
+
+export interface RuleCatalog {
+  hooks: Record<"alloc" | "write" | "exec" | "support", string[]>;
+  postex_rules: Record<string, unknown>[];
+  postex_suppressions: Record<string, unknown>[];
+  classifier: {
+    rules: Record<string, unknown>[];
+    custom_rules: Record<string, unknown>[];
+    techniques?: Record<string, unknown>[];
+  };
+  counts: Record<string, number>;
 }

@@ -30,6 +30,7 @@ class AgentPolicy:
     net_watch_minutes: int = 5
     auto_attach: bool = True
     beacon: bool = True
+    beacon_private: bool = False
     auto_kill: bool = False
     auto_kill_min_severity: str = "CRITICAL"
     folders: list[str] = field(default_factory=list)
@@ -42,6 +43,8 @@ class AgentPolicy:
     score_high: int = 55
     score_med: int = 30
     score_weights: list[dict[str, Any]] = field(default_factory=list)
+    # Console-pushed signature-FP suppressions (ruleset fp_suppressions).
+    fp_suppressions: list[dict[str, Any]] = field(default_factory=list)
     updated_at: str | None = None
 
     @classmethod
@@ -58,6 +61,7 @@ class AgentPolicy:
             net_watch_minutes=max(1, min(15, int(rules.get("net_watch", 5)))),
             auto_attach=bool(rules.get("auto_attach", True)),
             beacon=bool(rules.get("beacon", True)),
+            beacon_private=bool(rules.get("beacon_private", rules.get("include_private", False))),
             auto_kill=bool(rules.get("auto_kill", False)),
             auto_kill_min_severity=str(rules.get("auto_kill_min_severity") or "CRITICAL").upper(),
             folders=_str_list(rules.get("folders")),
@@ -70,6 +74,11 @@ class AgentPolicy:
             score_high=int(score.get("high", 55)),
             score_med=int(score.get("med", 30)),
             score_weights=[dict(item) for item in weights if isinstance(item, dict)],
+            fp_suppressions=[
+                dict(item)
+                for item in rules.get("fp_suppressions") or []
+                if isinstance(item, dict)
+            ],
             updated_at=datetime.now(timezone.utc).isoformat(),
         )
 
@@ -87,6 +96,7 @@ class AgentPolicy:
             minimum_operational_kinds=self.min_primitives,
             require_cross_process_findings=base.require_cross_process_findings,
             ignore_same_process_findings=base.ignore_same_process_findings,
+            ignore_same_image_findings=base.ignore_same_image_findings,
             disabled_rules=list(base.disabled_rules),
             rule_settings=dict(base.rule_settings),
             custom_rules=list(base.custom_rules),
@@ -118,6 +128,7 @@ class AgentPolicy:
             net_watch_minutes=max(1, min(15, int(raw.get("network_watch_minutes", raw.get("net_watch_minutes", 5))))),
             auto_attach=bool(raw.get("auto_attach", True)),
             beacon=bool(raw.get("beacon", True)),
+            beacon_private=bool(raw.get("beacon_private", raw.get("include_private", False))),
             auto_kill=bool(raw.get("auto_kill", False)),
             auto_kill_min_severity=str(raw.get("auto_kill_min_severity") or "CRITICAL").upper(),
             folders=_str_list(raw.get("folders")),

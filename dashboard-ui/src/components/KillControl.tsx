@@ -13,6 +13,9 @@ export function KillControl({
   if (state?.status === "terminated") {
     return <span className="chip chip-CRITICAL" title={state.detail || undefined}>TERMINATED</span>;
   }
+  if (state?.status === "exited") {
+    return <span className="chip chip-LOW" title={state.detail || undefined}>EXITED</span>;
+  }
   if (state?.status === "pending") {
     return <span className="chip chip-accent" title="Waiting for the agent to confirm">Killing…</span>;
   }

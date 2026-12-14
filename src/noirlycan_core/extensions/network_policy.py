@@ -16,6 +16,21 @@ def is_private_or_local_destination(value: str | None) -> bool:
     return address.is_private or address.is_loopback or address.is_link_local
 
 
+def is_local_destination(value: str | None) -> bool:
+    """Loopback / link-local / localhost — traffic that can never be a C2."""
+    if not value:
+        return True
+    host = value.strip().lower()
+    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        lowered = host
+        return lowered.endswith(".local") or lowered.endswith(".lan")
+    return address.is_loopback or address.is_link_local
+
+
 def _matches_allowlist(value: str | None, allowlist: list[str] | None) -> bool:
     if not value or not allowlist:
         return False
@@ -41,10 +56,18 @@ def is_external_beacon_candidate(
     *,
     enabled: bool = True,
     allowlist: list[str] | None = None,
+    include_private: bool = False,
 ) -> bool:
     if not enabled:
         return False
     if _matches_allowlist(destination_ip, allowlist) or _matches_allowlist(destination_hostname, allowlist):
+        return False
+    if include_private:
+        # Lab deployments beacon to a C2 on the LAN — count every routable
+        # destination; only loopback/link-local noise stays excluded.
+        for destination in (destination_ip, destination_hostname):
+            if destination and not is_local_destination(destination):
+                return True
         return False
     if destination_ip and not is_private_or_local_destination(destination_ip):
         return True
